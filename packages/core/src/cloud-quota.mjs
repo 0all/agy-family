@@ -708,6 +708,7 @@ function tokenNeedsRefresh(credential, now) {
 
 export async function syncPersonalAccountQuota({
   home = homedir(),
+  stateDir = '',
   expectedEmailHash = '',
   now = Date.now(),
   force = false,
@@ -724,7 +725,7 @@ export async function syncPersonalAccountQuota({
   const effectiveMinAgeMs =
     minAgeMs !== undefined && minAgeMs !== null
       ? Math.max(0, Number(minAgeMs) || 0)
-      : Math.max(MIN_AUTO_CLOUD_QUOTA_INTERVAL_MS, resolveSyncIntervalSeconds({ home }) * 1000);
+      : Math.max(MIN_AUTO_CLOUD_QUOTA_INTERVAL_MS, resolveSyncIntervalSeconds({ home, stateDir }) * 1000);
   const expected = normalizeSha256Hex(expectedEmailHash);
   if (!force && cacheIsFresh(home, expected, now, effectiveMinAgeMs)) {
     return { captured: false, reason: 'cache-fresh', quota: null };

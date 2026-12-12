@@ -245,9 +245,23 @@ export function resolveHostEntry(selector = '', { home = homedir() } = {}) {
   return null;
 }
 
-export function savedBoardCredentials(url, { host, client, home = homedir() } = {}) {
+export function savedBoardCredentials(url, { host, client, clients, home = homedir() } = {}) {
   const linked = sameBoardUrl(host?.url, url) ? host : readHostsRegistry({ home }).hosts.find((h) => sameBoardUrl(h.url, url));
-  const joined = sameBoardUrl(client?.url, url) ? client : null;
+  let joined = null;
+  // Prefer an explicitly selected single membership (`client`) before searching `clients`,
+  // so same-board multi-seat setups honor the chosen seat's token.
+  if (client) {
+    if (Array.isArray(client)) {
+      joined = client.find((m) => sameBoardUrl(m?.url, url)) || null;
+    } else if (sameBoardUrl(client.url, url)) {
+      joined = client;
+    } else if (Array.isArray(client.memberships)) {
+      joined = client.memberships.find((m) => sameBoardUrl(m?.url, url)) || null;
+    }
+  }
+  if (!joined && Array.isArray(clients)) {
+    joined = clients.find((m) => sameBoardUrl(m?.url, url)) || null;
+  }
   return { adminKey: linked?.adminKey || '', token: joined?.token || '', viewKey: joined?.viewKey || '' };
 }
 
@@ -481,6 +495,7 @@ export async function createMemberInvite({
   email = '',
   quotaPct = null,
   color = '',
+  usageSince = undefined,
   fetchFn = globalThis.fetch,
 }) {
   const payload = {
@@ -489,6 +504,7 @@ export async function createMemberInvite({
     ...(email ? { email: String(email).trim() } : {}),
     ...(quotaPct !== null && quotaPct !== undefined && quotaPct !== '' ? { quotaPct: Number(quotaPct) } : {}),
     ...(color ? { color: String(color).trim() } : {}),
+    ...(usageSince !== undefined ? { usageSince } : {}),
   };
   if (!payload.name) throw new Error('Member name is required.');
   const res = await adminApiRequest({

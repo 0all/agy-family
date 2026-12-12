@@ -33,7 +33,8 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     lock_mode TEXT NOT NULL DEFAULT 'auto',
     lock_reason TEXT,
     lock_until INTEGER,
-    locked_at INTEGER
+    locked_at INTEGER,
+    usage_since INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS usage_buckets (
     member_id TEXT NOT NULL,
@@ -283,6 +284,7 @@ export async function ensureSchema(db) {
     'ALTER TABLE members ADD COLUMN lock_reason TEXT',
     'ALTER TABLE members ADD COLUMN lock_until INTEGER',
     'ALTER TABLE members ADD COLUMN locked_at INTEGER',
+    'ALTER TABLE members ADD COLUMN usage_since INTEGER',
     'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT',
   ]) {
     try {

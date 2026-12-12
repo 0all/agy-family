@@ -18,8 +18,8 @@ export {
   MIN_SYNC_INTERVAL_SECONDS,
 } from './sync-interval-policy.mjs';
 
-export function syncSchedulePath(home = homedir()) {
-  return join(home, '.config', 'agy-family', 'sync-schedule.json');
+export function syncSchedulePath(home = homedir(), stateDir = '') {
+  return join(stateDir || join(home, '.config', 'agy-family'), 'sync-schedule.json');
 }
 
 function writeJsonAtomic(filePath, data) {
@@ -39,8 +39,8 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
-function readSchedule(home) {
-  const filePath = syncSchedulePath(home);
+function readSchedule(home, stateDir = '') {
+  const filePath = syncSchedulePath(home, stateDir);
   if (!existsSync(filePath)) return {};
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
@@ -50,30 +50,35 @@ function readSchedule(home) {
   }
 }
 
-function writeSchedule(home, data) {
-  writeJsonAtomic(syncSchedulePath(home), data);
+function writeSchedule(home, data, stateDir = '') {
+  writeJsonAtomic(syncSchedulePath(home, stateDir), data);
 }
 
-export function resolveSyncIntervalSeconds({ home = homedir() } = {}) {
-  const data = readSchedule(home);
+export function resolveSyncIntervalSeconds({ home = homedir(), stateDir = '' } = {}) {
+  const data = readSchedule(home, stateDir);
   if (data.intervalSource === 'server') return clampSyncIntervalSeconds(data.intervalSeconds);
   return DEFAULT_SYNC_INTERVAL_SECONDS;
 }
 
 export function rememberServerSyncInterval({
   home = homedir(),
+  stateDir = '',
   intervalSeconds,
   now = Date.now(),
 } = {}) {
   if (intervalSeconds === undefined || intervalSeconds === null || intervalSeconds === '') return null;
   const sec = clampSyncIntervalSeconds(intervalSeconds);
-  const prev = readSchedule(home);
-  writeSchedule(home, {
-    ...prev,
-    intervalSeconds: sec,
-    intervalSource: 'server',
-    intervalUpdatedAt: now,
-  });
+  const prev = readSchedule(home, stateDir);
+  writeSchedule(
+    home,
+    {
+      ...prev,
+      intervalSeconds: sec,
+      intervalSource: 'server',
+      intervalUpdatedAt: now,
+    },
+    stateDir,
+  );
   return sec;
 }
 
@@ -83,29 +88,30 @@ function lastActivity(data) {
 
 export function claimAutoSyncSlot({
   home = homedir(),
+  stateDir = '',
   now = Date.now(),
   alreadyClaimed = false,
 } = {}) {
-  const intervalSeconds = resolveSyncIntervalSeconds({ home });
-  const prev = readSchedule(home);
+  const intervalSeconds = resolveSyncIntervalSeconds({ home, stateDir });
+  const prev = readSchedule(home, stateDir);
   const last = lastActivity(prev);
   const intervalMs = intervalSeconds * 1000;
   if (!alreadyClaimed && last > 0 && now - last < intervalMs) {
     return { claimed: false, intervalSeconds, lastAutoSyncAt: last };
   }
-  writeSchedule(home, { ...prev, lastAttemptAt: now });
+  writeSchedule(home, { ...prev, lastAttemptAt: now }, stateDir);
   return { claimed: true, intervalSeconds, lastAutoSyncAt: now };
 }
 
-export function noteAutoSyncCompleted({ home = homedir(), now = Date.now() } = {}) {
-  const prev = readSchedule(home);
-  writeSchedule(home, { ...prev, lastCompletedAt: now });
-  return resolveSyncIntervalSeconds({ home });
+export function noteAutoSyncCompleted({ home = homedir(), stateDir = '', now = Date.now() } = {}) {
+  const prev = readSchedule(home, stateDir);
+  writeSchedule(home, { ...prev, lastCompletedAt: now }, stateDir);
+  return resolveSyncIntervalSeconds({ home, stateDir });
 }
 
-export function msUntilNextAutoSync({ home = homedir(), now = Date.now() } = {}) {
-  const intervalMs = resolveSyncIntervalSeconds({ home }) * 1000;
-  const last = lastActivity(readSchedule(home));
+export function msUntilNextAutoSync({ home = homedir(), stateDir = '', now = Date.now() } = {}) {
+  const intervalMs = resolveSyncIntervalSeconds({ home, stateDir }) * 1000;
+  const last = lastActivity(readSchedule(home, stateDir));
   if (!last) return intervalMs;
   return Math.max(0, intervalMs - (now - last));
 }

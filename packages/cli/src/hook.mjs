@@ -27,13 +27,33 @@ import {
   readMasterConfig,
   rememberServerSyncInterval,
   requestWebLoginTicket,
+  sameBoardUrl,
   writeActiveAccountCache,
 } from '../../core/src/index.mjs';
 import { openUrlInSystemBrowser } from './browser.mjs';
 import { readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { cancelPendingSync, wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
-import { assertCurrentClient, clientConfigDir, joinFamilyBoard, maybeRefreshSyncBinding, expiredUsageNotice, recoveryLimitNotice, pushClientSync, readJsonSafe, writeJsonAtomic, writeLockStateFromSyncResult } from './client-state.mjs';
+import { wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
+import {
+  assertCurrentClient,
+  cancelAllPendingSyncs,
+  clientConfigDir,
+  expiredUsageNotice,
+  findMembershipBySelector,
+  joinFamilyBoard,
+  maybeRefreshSyncBinding,
+  pushClientSync,
+  readClientMemberships,
+  readJsonSafe,
+  reconcileUsageSinceState,
+  recoveryLimitNotice,
+  removeClientMembership,
+  resolveMembershipForAccount,
+  resolveMembershipStateDir,
+  updateMembershipRecord,
+  writeJsonAtomic,
+  writeLockStateFromSyncResult,
+} from './client-state.mjs';
 import {
   assessClientVersion,
   checkPreInvocationVersionReminder,
@@ -73,7 +93,7 @@ When the \`agy-family\` \`PreInvocation\` hook is active in \`~/.gemini/config/h
 - \`/family open [group]\` — passwordless one-time browser login link
 - \`/family sync\` or \`/family sync --full\` — trigger immediate delta or full sync
 - \`/family audit\` — inspect the exact last uploaded JSON payload
-- \`/family join agyfam://join?d=...\` / \`/family leave\`
+- \`/family join [--force] agyfam://join?d=...\` / \`/family leave [group|--all]\`
 
 ## When This Skill Reaches the Model
 
@@ -211,7 +231,7 @@ export function uninstallAntigravityIntegration({ home = homedir() } = {}) {
   const skillDir = agySkillDir(home);
   const legacyDir = legacyAgySkillDir(home);
 
-  cancelPendingSync(home);
+  cancelAllPendingSyncs(home);
   let removedHook = false;
   const { exists, data, error } = readHooksFile(hooksFile);
   if (exists && !error && data && Object.prototype.hasOwnProperty.call(data, FAMILY_HOOK_NAME)) {
@@ -302,9 +322,10 @@ export function parseFamilySlashCommand(rawInput) {
   if (VALID_PERIODS.has(sub) && rest.length === 1) {
     return { kind: 'status', period: sub };
   }
-  if ((sub === 'status' || sub === 'board') && rest.length <= 2) {
+  if ((sub === 'status' || sub === 'board') && rest.length <= 3) {
     const p = (rest[1] || 'today').toLowerCase();
     if (!VALID_PERIODS.has(p)) return null;
+    if (rest.length === 3) return { kind: 'status', period: p, group: rest[2] };
     return { kind: 'status', period: p };
   }
   if (sub === 'sync' && rest.length <= 2) {
@@ -315,25 +336,54 @@ export function parseFamilySlashCommand(rawInput) {
   if ((sub === 'ls' || sub === 'list' || sub === 'info' || sub === 'groups') && rest.length === 1) {
     return { kind: 'ls' };
   }
-  if (sub === 'open' && rest.length <= 2) {
-    const arg = rest[1] || '';
-    const low = arg.toLowerCase();
-    if (!arg || low === '--link' || low === 'link') {
-      return { kind: 'open', linkOnly: Boolean(arg), group: '', joined: false };
+  if (sub === 'open' && rest.length <= 3) {
+    const a1 = rest[1] || '';
+    const a2 = rest[2] || '';
+    const low1 = a1.toLowerCase();
+    const low2 = a2.toLowerCase();
+    if (!a1) return { kind: 'open', linkOnly: false, group: '', joined: false };
+    if (rest.length === 2) {
+      if (low1 === '--link' || low1 === 'link') {
+        return { kind: 'open', linkOnly: true, group: '', joined: false };
+      }
+      if (low1 === '--joined' || low1 === 'joined') {
+        return { kind: 'open', linkOnly: false, group: '', joined: true };
+      }
+      return { kind: 'open', linkOnly: false, group: a1, joined: false };
     }
-    if (low === '--joined' || low === 'joined') {
-      return { kind: 'open', linkOnly: false, group: '', joined: true };
+    if (low1 === '--joined' || low1 === 'joined') {
+      if (low2 === '--link' || low2 === 'link') return { kind: 'open', linkOnly: true, group: '', joined: true };
+      return { kind: 'open', linkOnly: false, group: a2, joined: true };
     }
-    return { kind: 'open', linkOnly: false, group: arg, joined: false };
+    if (low1 === '--link' || low1 === 'link') {
+      if (low2 === '--joined' || low2 === 'joined') return { kind: 'open', linkOnly: true, group: '', joined: true };
+      return { kind: 'open', linkOnly: true, group: a2, joined: false };
+    }
+    if (low2 === '--link' || low2 === 'link') {
+      return { kind: 'open', linkOnly: true, group: a1, joined: false };
+    }
+    if (low2 === '--joined' || low2 === 'joined') {
+      return { kind: 'open', linkOnly: false, group: a1, joined: true };
+    }
+    return null;
   }
-  if (sub === 'audit' && rest.length === 1) {
+  if (sub === 'audit' && rest.length <= 2) {
+    if (rest.length === 2) return { kind: 'audit', group: rest[1] };
     return { kind: 'audit' };
   }
-  if (sub === 'join' && rest.length === 2) {
-    return { kind: 'join', invite: rest[1] };
+  if (sub === 'join' && (rest.length === 2 || rest.length === 3)) {
+    const hasForce = rest.slice(1).some((x) => x.toLowerCase() === '--force' || x.toLowerCase() === '-f');
+    const nonFlags = rest.slice(1).filter((x) => x.toLowerCase() !== '--force' && x.toLowerCase() !== '-f');
+    if (nonFlags.length !== 1) return null;
+    return hasForce ? { kind: 'join', invite: nonFlags[0], force: true } : { kind: 'join', invite: nonFlags[0] };
   }
-  if (sub === 'leave' && rest.length === 1) {
-    return { kind: 'leave' };
+  if (sub === 'leave' && rest.length <= 2) {
+    if (rest.length === 1) return { kind: 'leave' };
+    const arg = rest[1];
+    if (arg.toLowerCase() === '--all' || arg.toLowerCase() === 'all') {
+      return { kind: 'leave', all: true };
+    }
+    return { kind: 'leave', group: arg };
   }
   if ((sub === 'help' || sub === '-h' || sub === '--help') && rest.length === 1) {
     return { kind: 'help' };
@@ -378,7 +428,7 @@ function buildLockBlockedResponse(plainMessage) {
   };
 }
 
-function detectHookSurface(payload) {
+export function detectHookSurface(payload) {
   const hint = `${String(payload?.transcriptPath || '')} ${String(payload?.artifactDirectoryPath || '')}`.toLowerCase();
   if (/[\\/]antigravity-ide[\\/]/.test(hint)) return 'desktop';
   if (/[\\/]antigravity-cli[\\/]/.test(hint)) return 'cli';
@@ -809,6 +859,95 @@ function formatStatusText(board, cfg) {
   return lines.join('\n');
 }
 
+async function pickHookMembership({
+  memberships,
+  activeId = '',
+  selector = '',
+  surface = 'cli',
+  hookEmailHash = '',
+  home,
+  now,
+  allowFallback = true,
+  freshSystemCredential = false,
+}) {
+  if (!Array.isArray(memberships) || memberships.length === 0) {
+    return { membership: null, matched: false, reason: 'empty', activeHash: hookEmailHash || '' };
+  }
+  if (selector) {
+    const bySel = findMembershipBySelector(memberships, selector);
+    return { membership: bySel, matched: Boolean(bySel), reason: bySel ? 'selector' : 'not-found', activeHash: hookEmailHash || '' };
+  }
+  if (memberships.length === 1) {
+    return { membership: memberships[0], matched: true, reason: 'single', activeHash: hookEmailHash || '' };
+  }
+  let activeHash = hookEmailHash || '';
+  let activeBySource = null;
+  if (!activeHash) {
+    try {
+      const detected = await detectLocalActiveAccountHash({
+        home,
+        clientKind: surface === 'desktop' ? 'extension' : 'cli',
+        now,
+        freshSystemCredential,
+      });
+      activeHash = normalizeSha256Hex(detected?.emailHash || '');
+      activeBySource = detected?.bySource || null;
+    } catch {
+      activeHash = '';
+    }
+  }
+  const resolved = resolveMembershipForAccount(memberships, { activeHash, activeBySource, surface });
+  if (resolved.membership || !allowFallback) {
+    return resolved;
+  }
+  const fallback = memberships.find((m) => m.id === activeId) || memberships[0];
+  return { ...resolved, membership: fallback, fallback: true };
+}
+
+function formatSingleSyncOutcome({ res, cfg, fullSync, now }) {
+  const m = res?.member || {};
+  const verNotice = formatInlineVersionNotice({
+    localVersion: HOOK_CLIENT_VERSION,
+    serverVersion: res?.serverVersion || '',
+    minClientVersion: res?.minClientVersion || '',
+  });
+  const verSuffix = verNotice ? `\n\n${verNotice}` : '';
+  if (res?.pausedByAccountMismatch || m.accountStatus === 'mismatch') {
+    return `⏸ 已切换至非家庭组 Google 账号：本轮对话增量已自动排除免计，不会计入家庭组看板（切回家庭组绑定账号后自动恢复同步）。${verSuffix}`;
+  }
+  const acctSuffix = m.accountStatus === 'verified' ? ' · ✓ 家庭组号' : '';
+  const quotaDetail = m.quotaStatus === 'pending' ? '个人份额待核对' :
+    m.quotaPct === 0
+      ? (m.quotaMode === 'subscription'
+          ? `分配份额 0%（未分配 · 本轮已耗周池 ${numSafe(m.poolUsedPct)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
+          : `分配份额 0%（未分配 · 今日占比 ${numSafe(m.sharePct)}% · 参考 ${fmtUsd(m.dailyUsedUsd)}）`)
+      : m.quotaMode === 'subscription'
+        ? `本轮周限额估算已用 ${numSafe(m.quotaUsedPct)}%（占总池 ${numSafe(m.poolUsedPct)}% / 分配份额 ${numSafe(m.quotaPct ?? 100)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
+        : `今日占比 ${numSafe(m.sharePct)}%（分配份额 ${numSafe(m.quotaPct ?? 100)}% · 参考 ${fmtUsd(m.dailyUsedUsd)}）`;
+  const scopedPool = Array.isArray(m.lock?.lockedPools) && m.lock.lockedPools.length === 1 ? m.lock.lockedPools[0] : '';
+  const syncPending = Array.isArray(m.lock?.pendingMembers)
+    ? m.lock.pendingMembers.map((n) => sanitizePlainInline(n, 20)).filter(Boolean).slice(0, 3)
+    : [];
+  const lockSuffix = isEffectiveLockActive(m.lock, now)
+    ? `\n\n🔒 客户端锁定生效中：${
+        m.lock.source === 'manual'
+          ? '管理员已手动锁定'
+          : scopedPool === 'thirdParty'
+            ? 'Claude 池已触发超额自动锁定（切回 Gemini 模型仍可继续使用）'
+            : scopedPool === 'gemini'
+              ? 'Gemini 池已触发超额自动锁定（切回 Claude 模型仍可继续使用）'
+              : '已触发超额自动锁定'
+      }${m.lock.reason ? `（${sanitizePlainInline(m.lock.reason, 120)}）` : ''}${
+        m.lock.provisional
+          ? `（当前按已上报消耗触发，待 ${syncPending.length ? syncPending.join('、') : '其他成员'} 同步后若核实未超额将自动解除）`
+          : ''
+      }。`
+    : m.lock?.deferred
+      ? `\n\n⏳ 超额自动锁定已暂缓：本轮已上报消耗较少，等待 ${syncPending.length ? syncPending.join('、') : '其他成员'} 同步核实。`
+      : '';
+  return `✅ 同步完成（${fullSync ? '全量' : '增量'} ${numSafe(res?.acceptedBuckets)} 桶）· ${sanitizePlainInline(m.name || cfg.memberName || '本人', 40)}${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}${res?.expiredBucketCount ? '\n\n' + expiredUsageNotice(res.expiredBucketCount, cfg) : ''}${res?.lowerBoundBucketCount ? '\n\n' + recoveryLimitNotice(res.lowerBoundBucketCount) : ''}`;
+}
+
 export async function handlePreInvocation(
   payload,
   {
@@ -828,12 +967,6 @@ export async function handlePreInvocation(
     writeActiveAccountCache(hookEmailHash, { home, slot: surface, source: 'hook', now });
   }
 
-  const cfgPath = join(clientConfigDir(home), 'client.json');
-  const lastResPath = join(clientConfigDir(home), 'last-result.json');
-  const lastPayloadPath = join(clientConfigDir(home), 'last-payload.json');
-  const reminderPath = join(clientConfigDir(home), 'last-reminder.json');
-  const lockStatePath = join(clientConfigDir(home), 'lock-state.json');
-
   // Only enforce locks & version gate at clean turn boundaries (`invocationNum === 0`).
   // Terminating mid-turn (`invocationNum > 0`, between tool_call/tool_result and the closing
   // assistant reply) leaves the trajectory unclosed and causes Antigravity Desktop IDE (especially
@@ -843,12 +976,84 @@ export async function handlePreInvocation(
   }
 
   const cmd = parseFamilySlashCommand(payload.lastUserInput);
+  const clientState = readClientMemberships(home);
+  const { memberships, activeId } = clientState;
 
   // Normal prompt (not a bare /family slash command): enforce active locks & minimum version gate (0 tokens), or inject a non-blocking gentle reminder.
   if (!cmd) {
-    const cfg = readJsonSafe(cfgPath);
-    const lastRes = readJsonSafe(lastResPath);
+    if (memberships.length === 0) return {};
+    let picked = await pickHookMembership({
+      memberships,
+      activeId,
+      surface,
+      hookEmailHash,
+      home,
+      now,
+      allowFallback: false,
+    });
+    if (!picked.membership && picked.reason === 'ambiguous') {
+      // Retry with a fresh OS credential lookup before concluding active account is unknown.
+      picked = await pickHookMembership({
+        memberships,
+        activeId,
+        surface,
+        hookEmailHash,
+        home,
+        now,
+        allowFallback: false,
+        freshSystemCredential: true,
+      });
+    }
+    if (!picked.membership) {
+      // Confirmed personal/unrelated account -> pass through immediately.
+      if (picked.reason !== 'ambiguous') return {};
+      // Fail-closed parity with single-group mode when active Google account cannot be read at all:
+      // enforce any active lock or minimum-version block across joined memberships.
+      const snaps = await Promise.all(
+        memberships.map(async (mCfg) => {
+          if (!mCfg?.url) return null;
+          const mDir = resolveMembershipStateDir(home, mCfg);
+          const mLastRes = readJsonSafe(join(mDir, 'last-result.json'));
+          const mLockSnap = await resolveCurrentLockSnapshot({
+            cfg: mCfg,
+            lastRes: mLastRes,
+            lockStatePath: join(mDir, 'lock-state.json'),
+            fetchFn,
+            now,
+            allowNetwork: true,
+          });
+          return { mCfg, mLastRes, mLockSnap };
+        }),
+      );
+      for (const item of snaps) {
+        if (!item) continue;
+        if (doesLockApplyToModel(item.mLockSnap?.lock, payload.modelName, now)) {
+          return buildLockBlockedResponse(
+            formatLockBlockedMessage({ lock: item.mLockSnap.lock, statusSnapshot: item.mLockSnap, cfg: item.mCfg, now }),
+          );
+        }
+      }
+      for (const item of snaps) {
+        if (!item) continue;
+        const mVer = resolveCurrentVersionState({
+          localVersion: HOOK_CLIENT_VERSION,
+          lockSnap: item.mLockSnap,
+          lastRes: item.mLastRes,
+        });
+        if (mVer.level === 'blocked' && !isManagerRole({ lockSnap: item.mLockSnap, lastRes: item.mLastRes, cfg: item.mCfg })) {
+          return buildLockBlockedResponse(formatVersionBlockedMessage({ versionInfo: mVer, cfg: item.mCfg }));
+        }
+      }
+      return {};
+    }
+    const cfg = picked.membership;
     if (!cfg?.url) return {};
+
+    const stateDir = resolveMembershipStateDir(home, cfg);
+    const lastResPath = join(stateDir, 'last-result.json');
+    const reminderPath = join(stateDir, 'last-reminder.json');
+    const lockStatePath = join(stateDir, 'lock-state.json');
+    const lastRes = readJsonSafe(lastResPath);
 
     const lockSnap = await resolveCurrentLockSnapshot({ cfg, lastRes, lockStatePath, fetchFn, now, allowNetwork: true });
     if (doesLockApplyToModel(lockSnap?.lock, payload.modelName, now)) {
@@ -884,6 +1089,7 @@ export async function handlePreInvocation(
         localVersion: HOOK_CLIENT_VERSION,
         lastRes: effectiveLastResForReminder,
         home,
+        stateDir,
         now,
       });
       return verNotice ? buildGentleReminderResponse(verNotice) : {};
@@ -957,21 +1163,21 @@ export async function handlePreInvocation(
       [
         '/family 指令速查',
         '',
-        '- /family 或 /family 7d / /family cycle / /family 30d — 查看家庭组用量排行与主号订阅余量',
-        '- /family ls — 一览本机管理与加入的所有家庭组（网址、主号、成员与当前账号）',
+        '- /family 或 /family 7d / /family cycle / /family 30d — 查看当前匹配家庭组用量排行与主号订阅余量',
+        '- /family ls — 一览本机管理与加入的所有家庭组（网址、主号、成员与当前账号匹配状态）',
         '- /family open [组名或序号] — 生成一次性免密登录链接打开网页看板（无需密码）',
-        '- /family sync 或 /family sync --full — 立即增量/全量同步本机 IDE + CLI 用量',
-        '- /family audit — 查看最近一次上报的脱敏 JSON（隐私审计）',
-        '- /family join agyfam://join?d=... — 粘贴邀请码加入或切换家庭组',
-        '- /family leave — 退出家庭组并删除本地凭证',
+        '- /family sync 或 /family sync --full — 立即增量/全量同步本机所有已加入家庭组用量',
+        '- /family audit [组名或序号] — 查看最近一次上报的脱敏 JSON（隐私审计）',
+        '- /family join [--force] agyfam://join?d=... — 加入家庭组（不同绑定邮箱自动并存，冲突需 --force）',
+        '- /family leave [组名或序号|--all] — 退出指定或全部家庭组并删除本地凭证',
       ].join('\n'),
     );
   }
 
   if (cmd.kind === 'ls') {
     const reg = readHostsRegistry({ home });
-    const cfgLocal = readJsonSafe(cfgPath);
     const localAcct = readLocalActiveEmailHint({ home });
+    const activeHash = hookEmailHash || localAcct?.emailHash || '';
     const mCfg = readMasterConfig({ home });
     const tapSt = inspectStatusLineTap({ home });
 
@@ -994,28 +1200,31 @@ export async function handlePreInvocation(
     }
     lines.push('');
 
-    lines.push('👥 我加入的家庭组');
-    if (!cfgLocal?.url) {
+    lines.push(`👥 我加入的家庭组（${memberships.length}）`);
+    if (memberships.length === 0) {
       lines.push('- 暂未加入（执行 /family join agyfam://join?d=... 加入家庭组）');
     } else {
-      const joinedUrl = String(cfgLocal.url).replace(/\/+$/, '');
-      const sameIdx = reg.hosts.findIndex((h) => h.url === joinedUrl);
-      const sameNote = sameIdx >= 0 ? ` (同我管理的家庭组 [${sameIdx + 1}] ${sanitizePlainInline(reg.hosts[sameIdx].id, 40)})` : '';
-      let acctNote = '';
-      if (cfgLocal.expectedEmailHash) {
-        if (localAcct?.emailHash) {
-          acctNote =
-            localAcct.emailHash === cfgLocal.expectedEmailHash
-              ? ' · ✓ 账号匹配'
-              : ' · ⚠ 账号不匹配（暂停上报）';
-        } else {
-          acctNote = ' · 已绑定 SHA-256 邮箱';
+      memberships.forEach((mEntry, idx) => {
+        const joinedUrl = String(mEntry.url).replace(/\/+$/, '');
+        const sameIdx = reg.hosts.findIndex((h) => sameBoardUrl(h.url, joinedUrl));
+        const sameNote = sameIdx >= 0 ? ` (同我管理的家庭组 [${sameIdx + 1}] ${sanitizePlainInline(reg.hosts[sameIdx].id, 40)})` : '';
+        let acctNote = '';
+        if (mEntry.expectedEmailHash) {
+          if (activeHash) {
+            acctNote =
+              activeHash === mEntry.expectedEmailHash
+                ? ' · ✓ 当前账号匹配'
+                : ' · ⏸ 非当前账号（免计）';
+          } else {
+            acctNote = ' · 已绑定 SHA-256 邮箱';
+          }
         }
-      }
-      lines.push(
-        `- ${sanitizePlainInline(cfgLocal.boardTitle || joinedUrl, 80)}${sameNote} — ${joinedUrl}`,
-      );
-      lines.push(`  成员：${sanitizePlainInline(cfgLocal.memberName || '(已绑定)', 40)}${acctNote}`);
+        const prefix = memberships.length > 1 ? `[${idx + 1}] ` : '';
+        lines.push(
+          `- ${prefix}${sanitizePlainInline(mEntry.boardTitle || joinedUrl, 80)}${sameNote} — ${joinedUrl}`,
+        );
+        lines.push(`  成员：${sanitizePlainInline(mEntry.memberName || '(已绑定)', 40)}${acctNote}`);
+      });
     }
     lines.push('');
 
@@ -1028,48 +1237,96 @@ export async function handlePreInvocation(
 
   if (cmd.kind === 'join') {
     try {
-      const nextCfg = await joinFamilyBoard(cmd.invite, { home, now, fetchFn });
+      const nextCfg = await joinFamilyBoard(cmd.invite, { home, now, fetchFn, forceReplace: Boolean(cmd.force) });
       const syncOut = syncRunner
         ? await syncRunner({ cfg: nextCfg, fullSync: true, home })
         : await runHeadlessSync({ cfg: nextCfg, fullSync: true, home, fetchFn });
+      const multiNote =
+        nextCfg.totalMemberships > 1
+          ? `\n本机当前共加入 ${nextCfg.totalMemberships} 个家庭组（按当前登录 Google 邮箱自动分账与管控，输入 /family ls 查看）。`
+          : '';
       return buildZeroTokenResponse(
-        `✅ 已加入家庭组 ${sanitizePlainInline(nextCfg.boardTitle || nextCfg.url, 80)}（成员：${sanitizePlainInline(nextCfg.memberName || '已绑定', 40)}），并完成首次同步（${syncOut?.acceptedBuckets ?? 0} 个小时桶）。\n\n输入 /family 查看家庭组实时看板。`,
+        `✅ 已加入家庭组 ${sanitizePlainInline(nextCfg.boardTitle || nextCfg.url, 80)}（成员：${sanitizePlainInline(nextCfg.memberName || '已绑定', 40)}），并完成首次同步（${syncOut?.acceptedBuckets ?? 0} 个小时桶）。${multiNote}\n\n输入 /family 查看家庭组实时看板。`,
       );
     } catch (err) {
-      return buildZeroTokenResponse(`❌ 加入失败：${sanitizePlainInline(err?.message || err, 200)}`);
+      return buildZeroTokenResponse(`❌ 加入失败：${sanitizePlainInline(err?.message || err, 320)}`);
     }
   }
 
   if (cmd.kind === 'leave') {
-    cancelPendingSync(home);
-    if (existsSync(cfgPath)) rmSync(cfgPath, { force: true });
-    if (existsSync(lastResPath)) rmSync(lastResPath, { force: true });
-    if (existsSync(lockStatePath)) rmSync(lockStatePath, { force: true });
-    rmSync(join(clientConfigDir(home), 'family-quota-auth.json'), { force: true });
-    rmSync(join(clientConfigDir(home), 'account-ledger.json'), { force: true });
-    return buildZeroTokenResponse('✅ 已退出家庭组并清除本地邀请 Token（~/.config/agy-family/client.json）。');
+    const res = removeClientMembership(home, cmd.group || '', { all: Boolean(cmd.all) });
+    if (res.ambiguous) {
+      const listLines = res.remaining.map(
+        (m, idx) => `- [${idx + 1}] ${sanitizePlainInline(m.boardTitle || m.url, 60)}（${sanitizePlainInline(m.memberName || m.id, 30)}）`,
+      );
+      return buildZeroTokenResponse(
+        [
+          `本机当前加入了 ${res.remaining.length} 个家庭组，请指定要退出的组名/序号，或使用 /family leave --all 全部退出：`,
+          '',
+          ...listLines,
+          '',
+          '示例：/family leave 2  或  /family leave --all',
+        ].join('\n'),
+      );
+    }
+    if (res.notFound) {
+      return buildZeroTokenResponse(
+        `❌ 未找到已加入的家庭组 ${sanitizePlainInline(cmd.group, 40)}。输入 /family ls 查看所有已加入的家庭组。`,
+      );
+    }
+    if (res.remaining.length === 0) {
+      return buildZeroTokenResponse('✅ 已退出家庭组并清除本地邀请 Token（~/.config/agy-family/client.json）。');
+    }
+    const leftName = sanitizePlainInline(res.removed[0]?.boardTitle || res.removed[0]?.url || '', 60);
+    return buildZeroTokenResponse(
+      `✅ 已退出家庭组 ${leftName}（本机仍保留其余 ${res.remaining.length} 个家庭组，输入 /family ls 查看）。`,
+    );
   }
 
   if (cmd.kind === 'audit') {
-    const last = readJsonSafe(lastPayloadPath);
+    const picked = await pickHookMembership({
+      memberships,
+      activeId,
+      selector: cmd.group || '',
+      surface,
+      hookEmailHash,
+      home,
+      now,
+      allowFallback: !cmd.group,
+    });
+    if (cmd.group && !picked.membership) {
+      return buildZeroTokenResponse(
+        `❌ 未找到已加入的家庭组 ${sanitizePlainInline(cmd.group, 40)}。输入 /family ls 查看所有已加入的家庭组。`,
+      );
+    }
+    const auditDir = resolveMembershipStateDir(home, picked.membership);
+    const last = readJsonSafe(join(auditDir, 'last-payload.json'));
     if (!last) {
       return buildZeroTokenResponse('尚未同步过数据。先执行 /family sync 后即可查看最近一次上报的脱敏 JSON。');
     }
     const preview = JSON.stringify(last, null, 2);
     const trimmed = preview.length > 3500 ? `${preview.slice(0, 3500)}\n... (已截断，完整内容请运行 agy-family audit)` : preview;
+    const titleSuffix = picked.membership && memberships.length > 1
+      ? ` — ${sanitizePlainInline(picked.membership.boardTitle || picked.membership.url, 60)}`
+      : '';
     return buildZeroTokenResponse(
-      `最近一次上报原始 JSON（隐私审计）：\n\n${trimmed}`,
+      `最近一次上报原始 JSON（隐私审计${titleSuffix}）：\n\n${trimmed}`,
     );
   }
 
-  const cfg = readJsonSafe(cfgPath);
   const hostCfg = resolveHostEntry('', { home });
 
   if (cmd.kind === 'open') {
     let targetHost = null;
+    let targetJoined = null;
     if (cmd.group) {
-      targetHost = resolveHostEntry(cmd.group, { home });
+      if (!cmd.joined) {
+        targetHost = resolveHostEntry(cmd.group, { home });
+      }
       if (!targetHost) {
+        targetJoined = findMembershipBySelector(memberships, cmd.group);
+      }
+      if (!targetHost && !targetJoined) {
         return buildZeroTokenResponse(
           `❌ 未找到名为 ${sanitizePlainInline(cmd.group, 40)} 的家庭组。输入 /family ls 查看所有已记录的家庭组。`,
         );
@@ -1078,8 +1335,21 @@ export async function handlePreInvocation(
       targetHost = hostCfg;
     }
 
-    const openUrl = (cmd.joined ? cfg?.url : targetHost?.url || cfg?.url) || '';
-    const saved = savedBoardCredentials(openUrl, { client: cfg, host: targetHost, home });
+    if (!targetJoined) {
+      const pickedOpen = await pickHookMembership({
+        memberships,
+        activeId,
+        surface,
+        hookEmailHash,
+        home,
+        now,
+        allowFallback: true,
+      });
+      targetJoined = pickedOpen.membership;
+    }
+
+    const openUrl = (cmd.joined ? targetJoined?.url : targetHost?.url || targetJoined?.url) || '';
+    const saved = savedBoardCredentials(openUrl, { clients: memberships, client: targetJoined, host: targetHost, home });
     const openAdminKey = cmd.joined ? '' : saved.adminKey;
     const openToken = saved.token;
 
@@ -1119,8 +1389,77 @@ export async function handlePreInvocation(
     }
   }
 
-  const effectiveUrl = cfg?.url || hostCfg?.url || '';
-  const { adminKey: effectiveAdminKey } = savedBoardCredentials(effectiveUrl, { host: hostCfg, home });
+  if (cmd.kind === 'sync') {
+    const syncable = memberships.filter((m) => m.url && m.token);
+    if (syncable.length === 0) {
+      return buildZeroTokenResponse(
+        '尚未加入家庭组。请粘贴家庭组管理员发来的邀请码执行：\n\n/family join agyfam://join?d=...',
+      );
+    }
+    if (syncable.length === 1) {
+      const cfg = syncable[0];
+      try {
+        const res = syncRunner
+          ? await syncRunner({ cfg, fullSync: cmd.fullSync, home })
+          : await runHeadlessSync({ cfg, fullSync: cmd.fullSync, home, fetchFn });
+        return buildZeroTokenResponse(formatSingleSyncOutcome({ res, cfg, fullSync: cmd.fullSync, now }));
+      } catch (err) {
+        if (isVersionBlockedError(err)) {
+          return buildZeroTokenResponse(manualRecoveryGuide(err.minClientVersion));
+        }
+        return buildZeroTokenResponse(`❌ 同步失败：${sanitizePlainInline(err?.message || err, 200)}`);
+      }
+    }
+    const multiLines = [`多家庭组同步结果（共 ${syncable.length} 组）：`, ''];
+    const outcomes = await Promise.all(
+      syncable.map(async (cfg, i) => {
+        const title = sanitizePlainInline(cfg.boardTitle || cfg.url, 50);
+        try {
+          const res = syncRunner
+            ? await syncRunner({ cfg, fullSync: cmd.fullSync, home })
+            : await runHeadlessSync({ cfg, fullSync: cmd.fullSync, home, fetchFn });
+          return `[${i + 1}] ${title}\n${formatSingleSyncOutcome({ res, cfg, fullSync: cmd.fullSync, now })}`;
+        } catch (err) {
+          const msg = isVersionBlockedError(err)
+            ? manualRecoveryGuide(err.minClientVersion)
+            : `❌ 同步失败：${sanitizePlainInline(err?.message || err, 200)}`;
+          return `[${i + 1}] ${title}\n${msg}`;
+        }
+      }),
+    );
+    multiLines.push(...outcomes.flatMap((entry) => [entry, '']));
+    return buildZeroTokenResponse(multiLines.join('\n').trim());
+  }
+
+  // Default: /family [today|7d|cycle|30d] or /family status [period] [group]
+  const pickedStatus = await pickHookMembership({
+    memberships,
+    activeId,
+    selector: cmd.group || '',
+    surface,
+    hookEmailHash,
+    home,
+    now,
+    allowFallback: !cmd.group,
+  });
+  let cfg = pickedStatus.membership;
+  let targetHostForStatus = hostCfg;
+  if (cmd.group && !cfg) {
+    targetHostForStatus = resolveHostEntry(cmd.group, { home });
+    if (!targetHostForStatus) {
+      return buildZeroTokenResponse(
+        `❌ 未找到名为 ${sanitizePlainInline(cmd.group, 40)} 的家庭组。输入 /family ls 查看所有已记录的家庭组。`,
+      );
+    }
+  }
+
+  const effectiveUrl = cfg?.url || targetHostForStatus?.url || '';
+  const { adminKey: effectiveAdminKey } = savedBoardCredentials(effectiveUrl, {
+    clients: memberships,
+    client: cfg,
+    host: targetHostForStatus,
+    home,
+  });
 
   if (!cfg?.url || !cfg?.token) {
     if (effectiveUrl && effectiveAdminKey && cmd.kind === 'status') {
@@ -1141,65 +1480,6 @@ export async function handlePreInvocation(
     );
   }
 
-  if (cmd.kind === 'sync') {
-    try {
-      const res = syncRunner
-        ? await syncRunner({ cfg, fullSync: cmd.fullSync, home })
-        : await runHeadlessSync({ cfg, fullSync: cmd.fullSync, home, fetchFn });
-      const m = res?.member || {};
-      const verNotice = formatInlineVersionNotice({
-        localVersion: HOOK_CLIENT_VERSION,
-        serverVersion: res?.serverVersion || '',
-        minClientVersion: res?.minClientVersion || '',
-      });
-      const verSuffix = verNotice ? `\n\n${verNotice}` : '';
-      if (res?.pausedByAccountMismatch || m.accountStatus === 'mismatch') {
-        return buildZeroTokenResponse(
-          `⏸ 已切换至非家庭组 Google 账号：本轮对话增量已自动排除免计，不会计入家庭组看板（切回家庭组绑定账号后自动恢复同步）。${verSuffix}`,
-        );
-      }
-      const acctSuffix = m.accountStatus === 'verified' ? ' · ✓ 家庭组号' : '';
-      const quotaDetail = m.quotaStatus === 'pending' ? '个人份额待核对' :
-        m.quotaPct === 0
-          ? (m.quotaMode === 'subscription'
-              ? `分配份额 0%（未分配 · 本轮已耗周池 ${numSafe(m.poolUsedPct)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
-              : `分配份额 0%（未分配 · 今日占比 ${numSafe(m.sharePct)}% · 参考 ${fmtUsd(m.dailyUsedUsd)}）`)
-          : m.quotaMode === 'subscription'
-            ? `本轮周限额估算已用 ${numSafe(m.quotaUsedPct)}%（占总池 ${numSafe(m.poolUsedPct)}% / 分配份额 ${numSafe(m.quotaPct ?? 100)}% · 今日参考 ${fmtUsd(m.dailyUsedUsd)}）`
-            : `今日占比 ${numSafe(m.sharePct)}%（分配份额 ${numSafe(m.quotaPct ?? 100)}% · 参考 ${fmtUsd(m.dailyUsedUsd)}）`;
-      const scopedPool = Array.isArray(m.lock?.lockedPools) && m.lock.lockedPools.length === 1 ? m.lock.lockedPools[0] : '';
-      const syncPending = Array.isArray(m.lock?.pendingMembers)
-        ? m.lock.pendingMembers.map((n) => sanitizePlainInline(n, 20)).filter(Boolean).slice(0, 3)
-        : [];
-      const lockSuffix = isEffectiveLockActive(m.lock, now)
-        ? `\n\n🔒 客户端锁定生效中：${
-            m.lock.source === 'manual'
-              ? '管理员已手动锁定'
-              : scopedPool === 'thirdParty'
-                ? 'Claude 池已触发超额自动锁定（切回 Gemini 模型仍可继续使用）'
-                : scopedPool === 'gemini'
-                  ? 'Gemini 池已触发超额自动锁定（切回 Claude 模型仍可继续使用）'
-                  : '已触发超额自动锁定'
-          }${m.lock.reason ? `（${sanitizePlainInline(m.lock.reason, 120)}）` : ''}${
-            m.lock.provisional
-              ? `（当前按已上报消耗触发，待 ${syncPending.length ? syncPending.join('、') : '其他成员'} 同步后若核实未超额将自动解除）`
-              : ''
-          }。`
-        : m.lock?.deferred
-          ? `\n\n⏳ 超额自动锁定已暂缓：本轮已上报消耗较少，等待 ${syncPending.length ? syncPending.join('、') : '其他成员'} 同步核实。`
-          : '';
-      return buildZeroTokenResponse(
-        `✅ 同步完成（${cmd.fullSync ? '全量' : '增量'} ${numSafe(res?.acceptedBuckets)} 桶）· ${sanitizePlainInline(m.name || cfg.memberName || '本人', 40)}${acctSuffix} ${quotaDetail}${lockSuffix}${verSuffix}${res?.expiredBucketCount ? '\n\n' + expiredUsageNotice(res.expiredBucketCount) : ''}${res?.lowerBoundBucketCount ? '\n\n' + recoveryLimitNotice(res.lowerBoundBucketCount) : ''}`,
-      );
-    } catch (err) {
-      if (isVersionBlockedError(err)) {
-        return buildZeroTokenResponse(manualRecoveryGuide(err.minClientVersion));
-      }
-      return buildZeroTokenResponse(`❌ 同步失败：${sanitizePlainInline(err?.message || err, 200)}`);
-    }
-  }
-
-  // Default: /family [today|7d|cycle|30d]
   try {
     const board = await fetchBoardSummary({
       url: cfg.url,
@@ -1209,24 +1489,36 @@ export async function handlePreInvocation(
       adminKey: effectiveAdminKey,
       fetchFn,
     });
-    const lastRes = readJsonSafe(lastResPath);
-    return buildZeroTokenResponse(formatStatusText(board, { ...cfg, _lastRes: lastRes }));
+    const lastRes = readJsonSafe(join(resolveMembershipStateDir(home, cfg), 'last-result.json'));
+    let text = formatStatusText(board, { ...cfg, _lastRes: lastRes });
+    if (memberships.length > 1) {
+      const idx = memberships.findIndex((m) => m.id === cfg.id);
+      const matchTag =
+        pickedStatus.reason === 'selector'
+          ? '（手动指定）'
+          : pickedStatus.fallback
+            ? '（未匹配当前账号，显示默认组）'
+            : '（当前账号匹配）';
+      text += `\n本机共加入 ${memberships.length} 个家庭组，当前显示 [${idx >= 0 ? idx + 1 : 1}/${memberships.length}]${matchTag} · 输入 /family ls 查看全部`;
+    }
+    return buildZeroTokenResponse(text);
   } catch (err) {
     return buildZeroTokenResponse(`❌ 无法拉取家庭组看板（${cfg.url}）：${sanitizePlainInline(err?.message || err, 200)}`);
   }
 }
 
 export function runHeadlessSync(options) {
-  return withClientSyncLock(options.home || homedir(), () => uploadHeadless(options));
+  const home = options.home || homedir();
+  const stateDir = resolveMembershipStateDir(home, options.cfg);
+  return withClientSyncLock(home, () => uploadHeadless(options), { stateDir });
 }
 
 async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn = globalThis.fetch, lookbackDays = 31 } = {}) {
-  const dir = clientConfigDir(home);
-  const cfgPath = join(dir, 'client.json');
-  const scanCachePath = join(dir, 'scan-cache.json');
-  const syncedHashesPath = join(dir, 'synced-hashes.json');
-  const accountLedgerPath = join(dir, 'account-ledger.json');
-  const lastResPath = join(dir, 'last-result.json');
+  const stateDir = resolveMembershipStateDir(home, cfg);
+  const scanCachePath = join(stateDir, 'scan-cache.json');
+  const syncedHashesPath = join(stateDir, 'synced-hashes.json');
+  const accountLedgerPath = join(stateDir, 'account-ledger.json');
+  const lastResPath = join(stateDir, 'last-result.json');
 
   const deviceId = getOrCreateSharedDeviceId({ home, fallbackId: cfg.deviceId });
   await maybeRefreshSyncBinding(cfg, home, deviceId, fetchFn);
@@ -1246,6 +1538,8 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     trustHostedSources: Boolean(cfg.trustHostedSources),
     fullSync,
     lookbackDays,
+    usageSince: cfg.usageSince ?? null,
+    stateDir,
     forcePersonalQuota: true,
   });
   if (!scan.supported) {
@@ -1263,7 +1557,7 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     res = await pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes, scan, home, fetchFn, assertCurrent: () => assertCurrentClient(cfg, home) });
   } catch (err) {
     if (isVersionBlockedError(err)) {
-      recordVersionBlockResult({ home, err });
+      recordVersionBlockResult({ home, stateDir, err });
     }
     throw err;
   }
@@ -1271,36 +1565,42 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
   const localSavedAt = Date.now();
   writeJsonAtomic(lastResPath, { ...res, localSavedAt }, 0o600);
   writeLockStateFromSyncResult(res, { cfg, home, now: localSavedAt });
-  rememberServerSyncInterval({ home, intervalSeconds: res?.syncIntervalSeconds });
-  if (res.usageSyncComplete) noteAutoSyncCompleted({ home });
+  rememberServerSyncInterval({ home, stateDir, intervalSeconds: res?.syncIntervalSeconds });
+  if (res.usageSyncComplete) noteAutoSyncCompleted({ home, stateDir });
 
   if (res?.member) {
-    const existing = readJsonSafe(cfgPath) || cfg;
-    const prevExpected = normalizeSha256Hex(existing.expectedEmailHash || cfg.expectedEmailHash || '');
+    const prevExpected = normalizeSha256Hex(cfg.expectedEmailHash || '');
     const serverExpected = normalizeSha256Hex(res.member.expectedEmailHash || '');
     // Refuse silent downgrade from an already-bound family account to unbound (`""`).
     // Unbinding requires an explicit `agy-family join` with a new invite.
     const nextExpected = serverExpected || prevExpected;
     const bindingChanged = Boolean(serverExpected && prevExpected && serverExpected !== prevExpected);
+    const hasServerUsageSince = Object.prototype.hasOwnProperty.call(res.member, 'usageSince');
+    const nextUsageSince = hasServerUsageSince
+      ? (res.member.usageSince !== null && res.member.usageSince !== undefined && Number.isFinite(Number(res.member.usageSince)) && Number(res.member.usageSince) > 0
+          ? Math.floor(Number(res.member.usageSince))
+          : null)
+      : cfg.usageSince;
+    const usageSinceChanged = hasServerUsageSince && (cfg.usageSince ?? null) !== (nextUsageSince ?? null);
     if (
       (res.member.id && cfg.memberId !== res.member.id) ||
-      nextExpected !== prevExpected
+      nextExpected !== prevExpected ||
+      usageSinceChanged
     ) {
       if (bindingChanged) {
         rmSync(accountLedgerPath, { force: true });
         rmSync(syncedHashesPath, { force: true });
       }
-      writeJsonAtomic(
-        cfgPath,
-        {
-          ...existing,
-          deviceId,
-          memberId: res.member.id || existing.memberId,
-          memberName: res.member.name || existing.memberName || '',
-          expectedEmailHash: nextExpected,
-        },
-        0o600,
-      );
+      if (usageSinceChanged) {
+        reconcileUsageSinceState(stateDir, cfg.usageSince, nextUsageSince);
+      }
+      updateMembershipRecord(home, cfg, {
+        deviceId,
+        memberId: res.member.id || cfg.memberId,
+        memberName: res.member.name || cfg.memberName || '',
+        expectedEmailHash: nextExpected,
+        ...(hasServerUsageSince ? { usageSince: nextUsageSince } : {}),
+      });
     }
   }
   return res;
@@ -1308,11 +1608,23 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
 
 export function handleStop({ home = homedir(), executable = process.execPath, cliPath, spawnFn = spawn } = {}) {
   try {
-    const cfg = readJsonSafe(join(clientConfigDir(home), 'client.json'));
-    if (!cfg?.url || !cfg?.token || !cliPath) return {};
+    const { memberships } = readClientMemberships(home);
+    if (memberships.length === 0 || !cliPath) return {};
 
     if (inspectAntigravityIntegration({ home }).hookEnabled) {
-      wakePendingSync({ home, cfg, cliPath, executable, spawnFn, enqueue: true });
+      for (const m of memberships) {
+        if (!m?.url || !m?.token) continue;
+        wakePendingSync({
+          home,
+          cfg: m,
+          stateDir: resolveMembershipStateDir(home, m),
+          membershipId: m.id,
+          cliPath,
+          executable,
+          spawnFn,
+          enqueue: true,
+        });
+      }
     }
   } catch {
     // Always fail open so Stop hooks never disrupt the user's conversation.

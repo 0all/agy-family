@@ -8,8 +8,8 @@
 //    deltas accrued during that session are recorded in local `excluded` offsets and omitted from sync,
 //    so even switching accounts mid-hour never pollutes family group usage or share percentages.
 
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { estimateUsageUsd } from './pricing.mjs';
@@ -78,6 +78,30 @@ export function extractEmailFromHookPayload(payload) {
   return normalizeEmail(candidate);
 }
 
+function writeAccountCacheAtomic(cacheFile, data) {
+  mkdirSync(dirname(cacheFile), { recursive: true });
+  const tmpFile = `${cacheFile}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmpFile, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  try {
+    chmodSync(tmpFile, 0o600);
+  } catch {
+    // Ignore chmod errors on non-POSIX filesystems.
+  }
+  try {
+    renameSync(tmpFile, cacheFile);
+  } catch {
+    try {
+      rmSync(tmpFile, { force: true });
+    } catch {}
+    writeFileSync(cacheFile, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  }
+  try {
+    chmodSync(cacheFile, 0o600);
+  } catch {
+    // Ignore chmod errors on non-POSIX filesystems.
+  }
+}
+
 export function writeActiveAccountCache(
   emailHash,
   { home = homedir(), slot = 'any', source = 'detected', now = Date.now() } = {},
@@ -102,13 +126,7 @@ export function writeActiveAccountCache(
       observedAt: now,
       ...(slot === 'desktop' || slot === 'cli' ? { [slot]: entry } : {}),
     };
-    mkdirSync(dirname(cacheFile), { recursive: true });
-    writeFileSync(cacheFile, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    try {
-      chmodSync(cacheFile, 0o600);
-    } catch {
-      // Ignore chmod errors on non-POSIX filesystems.
-    }
+    writeAccountCacheAtomic(cacheFile, next);
     return true;
   } catch {
     return false;
@@ -166,13 +184,7 @@ function writeSystemCredentialAccountCache(emailHash, { home = homedir(), scopeF
         observedAt: now,
       },
     };
-    mkdirSync(dirname(cacheFile), { recursive: true });
-    writeFileSync(cacheFile, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    try {
-      chmodSync(cacheFile, 0o600);
-    } catch {
-      // Ignore chmod errors on non-POSIX filesystems.
-    }
+    writeAccountCacheAtomic(cacheFile, next);
     return true;
   } catch {
     return false;

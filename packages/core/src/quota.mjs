@@ -387,9 +387,9 @@ export function extractLocalSubscriptionQuota({
   const mHash = normalizeSha256Hex(mCfg?.emailHash || '');
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
   // Only allow master.json to satisfy this board when either no expectedEmailHash is set
-  // or master.json's bound account matches expectedEmailHash. Prevents leaking master quota/email
-  // to an unrelated third-party board!
-  const masterAppliesToBoard = Boolean(mCfg && (!cleanExpected || !mHash || mHash === cleanExpected));
+  // or master.json's bound account explicitly matches expectedEmailHash. Prevents leaking another
+  // account's quota/email to an unrelated family board when master.json has an empty emailHash!
+  const masterAppliesToBoard = Boolean(mCfg && (!cleanExpected || (mHash && mHash === cleanExpected)));
   const masterAgyBarKey = normalizeAgyBarKey(
     (masterAppliesToBoard ? mCfg?.agyBarKey || (mCfg?.emailAddress ? hashAgyBarAccountKey(mCfg.emailAddress) : '') : '') || '',
   );
@@ -451,8 +451,12 @@ export function extractLocalSubscriptionQuota({
   const buckets = normalizeBucketsForOutput(slot.buckets, obs);
   if (!buckets) return null;
 
+  const resolvedEmailHash = normalizeSha256Hex(slot.emailHash || (isMasterExplicit ? mHash : '') || cleanExpected || '');
+  if (cleanExpected && resolvedEmailHash && resolvedEmailHash !== cleanExpected) {
+    return null;
+  }
   return {
-    emailHash: normalizeSha256Hex(slot.emailHash || (isMasterExplicit ? mHash : '') || cleanExpected || ''),
+    emailHash: resolvedEmailHash,
     planTier: normalizePlanTier(slot.planTier || slot.tier || (isMasterExplicit ? mCfg?.planTier : '') || ''),
     accountLabel: String(slot.accountLabel || (isMasterExplicit ? mCfg?.maskedEmail : '') || ''),
     source: String(slot.source || 'agy-family-statusline'),

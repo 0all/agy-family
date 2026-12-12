@@ -67,6 +67,64 @@ function validateQuotaPctInput(rawVal) {
   return { provided: true, value: parseQuotaPctInput(n), error: '' };
 }
 
+const MIN_PLAUSIBLE_USAGE_SINCE_MS = Date.UTC(2000, 0, 1);
+
+function parseUsageSinceInput(raw, { timezoneOffsetMin = 480 } = {}) {
+  if (raw === undefined) return { provided: false, value: undefined, error: '' };
+  if (raw === null || raw === '') return { provided: true, value: null, error: '' };
+  const tzOffMs = (Number.isFinite(Number(timezoneOffsetMin)) ? Number(timezoneOffsetMin) : 480) * 60_000;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < MIN_PLAUSIBLE_USAGE_SINCE_MS) {
+      return { provided: true, value: null, error: '计入起始时间必须为有效的毫秒级时间戳（2000 年以后）。' };
+    }
+    return { provided: true, value: Math.floor(raw), error: '' };
+  }
+  if (typeof raw !== 'string') {
+    return { provided: true, value: null, error: '计入起始时间格式无效，请提供日期时间字符串或毫秒时间戳。' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { provided: true, value: null, error: '' };
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n) && n >= MIN_PLAUSIBLE_USAGE_SINCE_MS) {
+      return { provided: true, value: Math.floor(n), error: '' };
+    }
+    return { provided: true, value: null, error: '计入起始时间必须为有效的毫秒级时间戳（2000 年以后）。' };
+  }
+  const localDtMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (localDtMatch) {
+    const y = Number(localDtMatch[1]);
+    const mo = Number(localDtMatch[2]);
+    const d = Number(localDtMatch[3]);
+    const hh = Number(localDtMatch[4] || 0);
+    const mm = Number(localDtMatch[5] || 0);
+    const ss = Number(localDtMatch[6] || 0);
+    const utcWall = Date.UTC(y, mo - 1, d, hh, mm, ss);
+    const check = new Date(utcWall);
+    if (
+      !Number.isFinite(utcWall) ||
+      check.getUTCFullYear() !== y ||
+      check.getUTCMonth() !== mo - 1 ||
+      check.getUTCDate() !== d ||
+      hh > 23 ||
+      mm > 59 ||
+      ss > 59
+    ) {
+      return { provided: true, value: null, error: '计入起始时间格式无效，请提供有效日期时间。' };
+    }
+    const ts = Math.floor(utcWall - tzOffMs);
+    if (ts < MIN_PLAUSIBLE_USAGE_SINCE_MS) {
+      return { provided: true, value: null, error: '计入起始时间不能早于 2000 年。' };
+    }
+    return { provided: true, value: ts, error: '' };
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed) && parsed >= MIN_PLAUSIBLE_USAGE_SINCE_MS) {
+    return { provided: true, value: Math.floor(parsed), error: '' };
+  }
+  return { provided: true, value: null, error: '计入起始时间格式无效，请提供有效日期时间或毫秒时间戳。' };
+}
+
 function sumPinnedQuota(rows, excludeId = null) {
   let sum = 0;
   for (const r of rows || []) {
@@ -104,7 +162,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
   if (request.method === 'GET' && path === '/api/admin/overview') {
     const settings = await loadSettings(db, envDefaults);
     const membersRows = await db.all(
-      "SELECT id, name, role, color, quota_pct, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
+      "SELECT id, name, role, color, quota_pct, expected_email_hash, email_hint, email_address, last_account_status, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since, last_seen_at, last_client_kind, last_client_version, lock_mode, lock_reason, lock_until, locked_at FROM members ORDER BY CASE WHEN role = 'manager' THEN 0 ELSE 1 END, created_at ASC",
     );
     const resolvedQuotas = resolveFamilyQuotas((membersRows || []).filter((m) => m.active));
     const overviewBoard = await buildBoardPayload(db, { period: 'today', envDefaults, now });
@@ -276,6 +334,12 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const dailyCap = body.dailyCapUsd === null || body.dailyCapUsd === undefined ? null : Math.max(0, Number(body.dailyCapUsd));
     const weeklyCap = body.weeklyCapUsd === null || body.weeklyCapUsd === undefined ? null : Math.max(0, Number(body.weeklyCapUsd));
     const cycleCap = body.cycleCapUsd === null || body.cycleCapUsd === undefined ? null : Math.max(0, Number(body.cycleCapUsd));
+    const settings = await loadSettings(db, envDefaults);
+    const usageSinceParsed = parseUsageSinceInput(body.usageSince, { timezoneOffsetMin: settings.timezoneOffsetMin });
+    if (usageSinceParsed.error) {
+      return adminJsonRes({ error: usageSinceParsed.error }, 400);
+    }
+    const usageSince = usageSinceParsed.provided ? usageSinceParsed.value : now;
 
     const id = randomId('mem');
     const token = randomToken('agf');
@@ -290,8 +354,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       });
     }
     stmts.push({
-      sql: `INSERT INTO members (id, name, role, color, token_hash, expected_email_hash, email_hint, email_address, last_account_status, quota_pct, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      sql: `INSERT INTO members (id, name, role, color, token_hash, expected_email_hash, email_hint, email_address, last_account_status, quota_pct, daily_cap_usd, weekly_cap_usd, cycle_cap_usd, active, created_at, usage_since)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       params: [
         id,
         name,
@@ -307,11 +371,11 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         weeklyCap,
         cycleCap,
         now,
+        usageSince,
       ],
     });
     await runBatchedWrites(db, stmts);
 
-    const settings = await loadSettings(db, envDefaults);
     const origin = inferPublicOrigin(request, publicBaseUrl);
     const inviteUri = encodeInviteUri({
       url: origin,
@@ -337,6 +401,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           dailyCapUsd: dailyCap,
           weeklyCapUsd: weeklyCap,
           cycleCapUsd: cycleCap,
+          createdAt: now,
+          usageSince,
         },
         token,
         inviteUri,
@@ -539,6 +605,19 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         nextAccountStatus = lastHash ? (lastHash === nextExpectedHash ? 'verified' : 'mismatch') : 'unknown';
       }
 
+      const settingsForPatch = body.usageSince !== undefined ? await loadSettings(db, envDefaults) : null;
+      const usageSinceParsed = parseUsageSinceInput(body.usageSince, {
+        timezoneOffsetMin: settingsForPatch?.timezoneOffsetMin ?? 480,
+      });
+      if (usageSinceParsed.error) {
+        return adminJsonRes({ error: usageSinceParsed.error }, 400);
+      }
+      const existingUsageSince =
+        existing.usage_since !== null && existing.usage_since !== undefined && Number.isFinite(Number(existing.usage_since)) && Number(existing.usage_since) > 0
+          ? Math.floor(Number(existing.usage_since))
+          : null;
+      const nextUsageSince = usageSinceParsed.provided ? usageSinceParsed.value : existingUsageSince;
+
       const stmts = [];
       if (nextRole === 'manager') {
         stmts.push({
@@ -547,7 +626,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         });
       }
       stmts.push({
-        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_reason = ?, lock_until = ?, locked_at = ? WHERE id = ?',
+        sql: 'UPDATE members SET name = ?, role = ?, color = ?, expected_email_hash = ?, email_hint = ?, email_address = ?, last_account_status = ?, quota_pct = ?, daily_cap_usd = ?, weekly_cap_usd = ?, cycle_cap_usd = ?, active = ?, lock_mode = ?, lock_reason = ?, lock_until = ?, locked_at = ?, usage_since = ? WHERE id = ?',
         params: [
           nextName,
           nextRole,
@@ -565,9 +644,23 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
           nextLockReason,
           nextLockUntil,
           nextLockedAt,
+          nextUsageSince,
           id,
         ],
       });
+      let purgedBeforeCutoff = 0;
+      if (body.purgeBeforeUsageSince && nextUsageSince !== null) {
+        const purgeFloorHour = Math.floor(nextUsageSince / 3_600_000) * 3_600_000;
+        const purgeCountRow = await db.get(
+          'SELECT COUNT(*) AS cnt FROM usage_buckets WHERE member_id = ? AND bucket_hour_ms < ?',
+          [id, purgeFloorHour],
+        );
+        purgedBeforeCutoff = Number(purgeCountRow?.cnt || 0);
+        stmts.push({
+          sql: 'DELETE FROM usage_buckets WHERE member_id = ? AND bucket_hour_ms < ?',
+          params: [id, purgeFloorHour],
+        });
+      }
       if (nextExpectedHash !== (existing.expected_email_hash || null)) {
         stmts.push({ sql: 'DELETE FROM device_odometers WHERE member_id = ?', params: [id] });
         stmts.push({ sql: 'DELETE FROM device_sync_coverage WHERE member_id = ?', params: [id] });
@@ -578,6 +671,19 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         stmts.push({ sql: 'DELETE FROM web_tickets WHERE member_id = ?', params: [id] });
       }
       await runBatchedWrites(db, stmts);
+      if (purgedBeforeCutoff > 0 && nextUsageSince !== null) {
+        const purgeFloorHour = Math.floor(nextUsageSince / 3_600_000) * 3_600_000;
+        try {
+          await db.run('DELETE FROM quota_solo_baselines');
+        } catch {
+          // Ignore when table is absent in minimal fixtures.
+        }
+        try {
+          await db.run('DELETE FROM quota_solo_samples WHERE member_id = ? AND window_start_at < ?', [id, purgeFloorHour]);
+        } catch {
+          // Ignore when table is absent in minimal fixtures.
+        }
+      }
       return adminJsonRes({
         ok: true,
         id,
@@ -593,6 +699,8 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         lockReason: nextLockReason,
         lockUntil: nextLockUntil,
         lockedAt: nextLockedAt,
+        usageSince: nextUsageSince,
+        purgedBeforeCutoff,
       });
     }
 

@@ -192,7 +192,7 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
           };
         }
         const mHash = await sha256Hex(bearer);
-        const mem = await db.get('SELECT id, name, role, expected_email_hash FROM members WHERE token_hash = ? AND active = 1', [mHash]);
+        const mem = await db.get('SELECT id, name, role, expected_email_hash, usage_since FROM members WHERE token_hash = ? AND active = 1', [mHash]);
         if (mem) {
           await clearAuthFailure('bearer', ip);
           return {
@@ -204,6 +204,13 @@ export function createAuthHelpers({ db, adminKey = '', publicBaseUrl = '', authR
             memberName: mem.name,
             memberRole: mem.role,
             expectedEmailHash: mem.expected_email_hash || null,
+            usageSince:
+              mem.usage_since !== null &&
+              mem.usage_since !== undefined &&
+              Number.isFinite(Number(mem.usage_since)) &&
+              Number(mem.usage_since) > 0
+                ? Math.floor(Number(mem.usage_since))
+                : null,
           };
         }
         await recordAuthFailure('bearer', ip, now);
@@ -574,7 +581,7 @@ export async function handleAuthRoute({ request, url, path, now, ctx }) {
       isAdmin: caller.isAdmin,
       memberId: caller.memberId,
       memberName: caller.memberName,
-      ...(caller.via === 'member-token' ? { expectedEmailHash: caller.expectedEmailHash } : {}),
+      ...(caller.via === 'member-token' ? { expectedEmailHash: caller.expectedEmailHash, usageSince: caller.usageSince ?? null } : {}),
     });
   }
 

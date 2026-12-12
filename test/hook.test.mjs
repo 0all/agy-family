@@ -1030,3 +1030,187 @@ test('lock-state cache resists local/server clock skew and syncs unlock immediat
   assert.equal(statusFetched, 1, 'behind-UTC local clock must still refresh /api/member/status instead of freezing TTL');
   assert.deepEqual(passBehindClock, {});
 });
+
+test('multi-group hooks (#17): PreInvocation routes locks per active Google account, /family ls/leave work across groups, and Stop wakes every membership', async (t) => {
+  const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-multi-hook-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const cfgDir = clientConfigDir(home);
+  const dirB = join(cfgDir, 'memberships', 'grp_beta');
+  mkdirSync(dirB, { recursive: true });
+
+  const emailA = 'user.alpha@gmail.com';
+  const emailB = 'user.beta@gmail.com';
+  const hashA = hashEmailSha256(emailA);
+  const hashB = hashEmailSha256(emailB);
+  const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+
+  const clientV2 = {
+    version: 2,
+    deviceId: 'dev_multi_hook_01',
+    activeId: 'primary',
+    url: 'https://alpha.example.test',
+    token: 'agf_alpha',
+    memberId: 'mem_alpha',
+    memberName: 'Alice Alpha',
+    expectedEmailHash: hashA,
+    boardTitle: 'Alpha Family',
+    joinedAt: now - 10_000,
+    syncScope: 'scope_alpha',
+    memberships: [
+      {
+        id: 'primary',
+        stateDir: '',
+        deviceId: 'dev_multi_hook_01',
+        url: 'https://alpha.example.test',
+        token: 'agf_alpha',
+        memberId: 'mem_alpha',
+        memberName: 'Alice Alpha',
+        expectedEmailHash: hashA,
+        boardTitle: 'Alpha Family',
+        joinedAt: now - 10_000,
+        syncScope: 'scope_alpha',
+      },
+      {
+        id: 'grp_beta',
+        stateDir: 'memberships/grp_beta',
+        deviceId: 'dev_multi_hook_01',
+        url: 'https://beta.example.test',
+        token: 'agf_beta',
+        memberId: 'mem_beta',
+        memberName: 'Alice Beta',
+        expectedEmailHash: hashB,
+        boardTitle: 'Beta Family',
+        joinedAt: now - 5_000,
+        syncScope: 'scope_beta',
+      },
+    ],
+  };
+  writeFileSync(join(cfgDir, 'client.json'), JSON.stringify(clientV2, null, 2));
+
+  // Alpha is manually locked; Beta is unlocked.
+  writeFileSync(
+    join(cfgDir, 'lock-state.json'),
+    JSON.stringify({
+      url: 'https://alpha.example.test',
+      memberId: 'mem_alpha',
+      checkedAt: now - 5_000,
+      syncedAt: now - 5_000,
+      serverSyncedAt: now - 5_000,
+      lock: { locked: true, source: 'manual', mode: 'locked', reason: 'Alpha paused' },
+    }),
+  );
+  writeFileSync(
+    join(dirB, 'lock-state.json'),
+    JSON.stringify({
+      url: 'https://beta.example.test',
+      memberId: 'mem_beta',
+      checkedAt: now - 5_000,
+      syncedAt: now - 5_000,
+      serverSyncedAt: now - 5_000,
+      lock: { locked: false, source: 'none', mode: 'auto' },
+    }),
+  );
+
+  // 1. Slash command parser handles --force join, scoped leave, audit, open, status
+  assert.deepEqual(parseFamilySlashCommand('/family join --force "agyfam://join?d=xyz"'), {
+    kind: 'join',
+    invite: 'agyfam://join?d=xyz',
+    force: true,
+  });
+  assert.deepEqual(parseFamilySlashCommand('/family leave 2'), { kind: 'leave', group: '2' });
+  assert.deepEqual(parseFamilySlashCommand('/family leave --all'), { kind: 'leave', all: true });
+  assert.deepEqual(parseFamilySlashCommand('/family audit 2'), { kind: 'audit', group: '2' });
+  assert.deepEqual(parseFamilySlashCommand('/family open --joined 2'), { kind: 'open', linkOnly: false, group: '2', joined: true });
+
+  // 2. PreInvocation on emailA -> blocked by Alpha lock
+  const blockAlpha = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: 'write code', modelName: 'gemini-4-hydrogen', email: emailA },
+    { home, now, fetchFn: async () => { throw new Error('no network expected'); } },
+  );
+  assert.equal(blockAlpha.terminationBehavior, 'terminate');
+  assert.match(blockAlpha.injectSteps[0].errorMessage.userMessage, /Alpha paused/);
+  assert.match(blockAlpha.injectSteps[0].errorMessage.userMessage, /alpha\.example\.test/);
+
+  // 3. PreInvocation on emailB -> allowed (Beta is unlocked!)
+  const allowBeta = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: 'write code', modelName: 'gemini-4-hydrogen', email: emailB },
+    { home, now, fetchFn: async () => { throw new Error('no network expected'); } },
+  );
+  assert.deepEqual(allowBeta, {});
+
+  // 4. PreInvocation on unrelated personal account -> allowed immediately
+  const allowPersonal = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: 'write code', modelName: 'gemini-4-hydrogen', email: 'personal@gmail.com' },
+    { home, now, fetchFn: async () => { throw new Error('no network expected'); } },
+  );
+  assert.deepEqual(allowPersonal, {});
+
+  // 4b. PreInvocation when active account is undetectable (no hook email & no local token file)
+  // MUST fail closed across memberships rather than bypassing Alpha's active lock!
+  rmSync(join(cfgDir, 'active-account.json'), { force: true });
+  const failClosedAmbiguous = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: 'write code', modelName: 'gemini-4-hydrogen' },
+    { home, now, fetchFn: async () => { throw new Error('no network expected'); } },
+  );
+  assert.equal(failClosedAmbiguous.terminationBehavior, 'terminate', 'unknown active account in multi-group mode must fail closed on active lock');
+  assert.match(failClosedAmbiguous.injectSteps[0].errorMessage.userMessage, /Alpha paused/);
+
+  // 5. `/family ls` lists both groups and highlights active match
+  const lsRes = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family ls', email: emailB },
+    { home, now },
+  );
+  const lsText = lsRes.injectSteps[0].errorMessage.userMessage;
+  assert.match(lsText, /我加入的家庭组（2）/);
+  assert.match(lsText, /Alpha Family/);
+  assert.match(lsText, /Beta Family/);
+  assert.match(lsText, /✓ 当前账号匹配/);
+  assert.match(lsText, /⏸ 非当前账号/);
+
+  // 5b. `/family status today 2` labels manually selected group accurately
+  const statusSel = await handlePreInvocation(
+    { invocationNum: 0, lastUserInput: '/family status today 2', email: emailA },
+    {
+      home,
+      now,
+      fetchFn: async (u) => {
+        assert.ok(String(u).startsWith('https://beta.example.test/api/board'));
+        return Response.json({ boardTitle: 'Beta Family', period: 'today', summary: { onlineCount: 1, memberCount: 1 }, members: [] });
+      },
+    },
+  );
+  assert.match(statusSel.injectSteps[0].errorMessage.userMessage, /手动指定/);
+
+  // 6. `/family leave` without arg refuses ambiguous removal; `/family leave 2` removes only Beta
+  const ambigLeave = await handlePreInvocation({ invocationNum: 0, lastUserInput: '/family leave' }, { home, now });
+  assert.match(ambigLeave.injectSteps[0].errorMessage.userMessage, /\/family leave --all/);
+  assert.equal(existsSync(dirB), true);
+
+  // 7. `handleStop` wakes pending sync workers for BOTH memberships with explicit membershipId args
+  installAntigravityIntegration({ home, executable: '/usr/bin/node', cliPath: '/opt/agy-family.mjs' });
+  const spawned = [];
+  handleStop({
+    home,
+    executable: '/usr/bin/node',
+    cliPath: '/opt/agy-family.mjs',
+    spawnFn: (_exe, args) => {
+      spawned.push(args);
+      return { pid: 1000 + spawned.length, unref() {}, on() {} };
+    },
+  });
+  assert.equal(spawned.length, 2, 'Stop must enqueue & wake pending sync for every joined membership');
+  assert.equal(spawned[0][1], 'drain-pending');
+  assert.equal(spawned[0][3], 'primary', 'primary membership passes explicit membershipId so activeId switch cannot misroute drain-pending');
+  assert.equal(spawned[1][1], 'drain-pending');
+  assert.equal(spawned[1][3], 'grp_beta', 'secondary membership passes its membershipId to drain-pending');
+
+  // 8. Leaving group 2 via `/family leave 2` deletes grp_beta while preserving Alpha
+  const leaveBeta = await handlePreInvocation({ invocationNum: 0, lastUserInput: '/family leave 2' }, { home, now });
+  assert.match(leaveBeta.injectSteps[0].errorMessage.userMessage, /已退出家庭组 Beta Family/);
+  assert.equal(existsSync(dirB), false);
+  const afterLeave = JSON.parse(readFileSync(join(cfgDir, 'client.json'), 'utf8'));
+  assert.equal(afterLeave.memberships.length, 1);
+  assert.equal(afterLeave.memberships[0].id, 'primary');
+});

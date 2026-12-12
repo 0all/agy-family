@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { aggregateHourlyBuckets, DEFAULT_LOOKBACK_DAYS, MAX_BUCKET_AGE_MS, MAX_BUCKETS_PER_SYNC } from './buckets.mjs';
+import { aggregateHourlyBuckets, DEFAULT_LOOKBACK_DAYS, MAX_BUCKET_AGE_MS, MAX_BUCKETS_PER_SYNC, toHourBucketMs } from './buckets.mjs';
 import {
   applyAccountAttributionFilter,
   detectLocalActiveAccountHash,
@@ -108,6 +108,8 @@ export async function buildSyncPayload({
   trustHostedSources = false,
   fullSync = false,
   lookbackDays = DEFAULT_LOOKBACK_DAYS,
+  usageSince = null,
+  stateDir = '',
   now = Date.now(),
   refreshPersonalQuota = true,
   forcePersonalQuota = false,
@@ -121,6 +123,7 @@ export async function buildSyncPayload({
       const quotaExpectedHash = normalizeSha256Hex(expectedEmailHash || mCfg?.emailHash || '');
       await syncPersonalAccountQuota({
         home,
+        stateDir,
         expectedEmailHash: quotaExpectedHash,
         now,
         force: forcePersonalQuota === true,
@@ -144,6 +147,10 @@ export async function buildSyncPayload({
     forceRead: fullSync,
   });
   const sinceMs = now - Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS) * 24 * 60 * 60 * 1000;
+  const memberUsageSinceMs =
+    usageSince !== null && usageSince !== undefined && Number.isFinite(Number(usageSince)) && Number(usageSince) > 0
+      ? toHourBucketMs(Number(usageSince))
+      : null;
   const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now });
 
   const detected =
@@ -198,8 +205,16 @@ export async function buildSyncPayload({
     now,
   });
 
+  // Apply usageSince cutoff AFTER account attribution so account-ledger.json still tracks full
+  // lookback raw totals; if an admin later moves usageSince earlier (or clears it to null),
+  // intervening mismatch syncs will not mistakenly zero out newly exposed historical hours.
+  const attributedBuckets =
+    memberUsageSinceMs !== null
+      ? attr.buckets.filter((b) => Number(b.hourMs) >= memberUsageSinceMs)
+      : attr.buckets;
+
   const useDelta = !fullSync && syncedHashes && typeof syncedHashes === 'object';
-  const diff = diffSyncBuckets(attr.buckets, useDelta ? syncedHashes : null, { fullSync: !useDelta });
+  const diff = diffSyncBuckets(attributedBuckets, useDelta ? syncedHashes : null, { fullSync: !useDelta });
   const nextSyncedHashes =
     attr.hasMismatchSource && syncedHashes && typeof syncedHashes === 'object'
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
@@ -401,7 +416,19 @@ export async function fetchMemberIdentity({ url, token, deviceId, fetchFn = glob
   if (response.ok) {
     const me = await response.json();
     if (!me.authenticated || !me.memberId) throw new Error('Invalid or revoked member invite.');
-    identity = { memberId: me.memberId, memberName: me.memberName, expectedEmailHash: me.expectedEmailHash };
+    const hasUsageSince = Object.prototype.hasOwnProperty.call(me, 'usageSince');
+    const rawUsageSince = me.usageSince;
+    const usageSince = hasUsageSince
+      ? (rawUsageSince !== null && rawUsageSince !== undefined && Number.isFinite(Number(rawUsageSince)) && Number(rawUsageSince) > 0
+          ? Math.floor(Number(rawUsageSince))
+          : null)
+      : undefined;
+    identity = {
+      memberId: me.memberId,
+      memberName: me.memberName,
+      expectedEmailHash: me.expectedEmailHash,
+      ...(hasUsageSince ? { usageSince } : {}),
+    };
   } else if (response.status !== 404) {
     throw new Error(`Cannot verify this invite (HTTP ${response.status}).`);
   }
@@ -411,7 +438,19 @@ export async function fetchMemberIdentity({ url, token, deviceId, fetchFn = glob
     const heartbeat = await pushSyncPayload({ url, token, fetchFn, payload: { deviceId, client: { kind: 'cli', version: DEFAULT_CLIENT_VERSION }, incompleteSync: true, buckets: [] } });
     const member = heartbeat.member;
     if (!member?.id || (identity && member.id !== identity.memberId)) throw new Error('Cannot verify member identity.');
-    identity = { memberId: member.id, memberName: member.name || identity?.memberName, expectedEmailHash: member.expectedEmailHash };
+    const hasUsageSince = Object.prototype.hasOwnProperty.call(member, 'usageSince');
+    const rawUsageSince = member.usageSince;
+    const usageSince = hasUsageSince
+      ? (rawUsageSince !== null && rawUsageSince !== undefined && Number.isFinite(Number(rawUsageSince)) && Number(rawUsageSince) > 0
+          ? Math.floor(Number(rawUsageSince))
+          : null)
+      : identity?.usageSince;
+    identity = {
+      memberId: member.id,
+      memberName: member.name || identity?.memberName,
+      expectedEmailHash: member.expectedEmailHash,
+      ...(usageSince !== undefined ? { usageSince } : {}),
+    };
   }
   const expected = identity.expectedEmailHash;
   if (expected !== null && expected !== '' && !normalizeSha256Hex(expected)) throw new Error('Cannot verify the bound account.');

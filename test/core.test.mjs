@@ -2280,3 +2280,44 @@ test('detectLocalActiveAccountHash & readLocalActiveEmailHint fall back to Windo
   assert.equal(darwinRes.emailHash, null);
   assert.equal(darwinRes.source, 'none');
 });
+
+test('extractLocalSubscriptionQuota never leaks Account A quota into Board B when master.json has empty emailHash', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agf-quota-iso-'));
+  try {
+    const cfgDir = join(fakeHome, '.config', 'agy-family');
+    mkdirSync(cfgDir, { recursive: true });
+    const now = Date.UTC(2026, 11, 12, 10, 0, 0);
+    const hashA = hashEmailSha256('account.a@gmail.com');
+    const hashB = hashEmailSha256('account.b@gmail.com');
+
+    // Unbound master.json (empty emailHash) + quota cache holding Account A's slot
+    writeFileSync(join(cfgDir, 'master.json'), JSON.stringify({ emailHash: '', maskedEmail: '', boundAt: now }));
+    writeFileSync(
+      join(cfgDir, 'quota-cache.json'),
+      JSON.stringify({
+        lastAccountKey: hashA,
+        accounts: {
+          [hashA]: {
+            emailHash: hashA,
+            accountLabel: 'ac***@gmail.com',
+            planTier: 'Google AI Ultra',
+            observedAt: now - 10_000,
+            buckets: { 'gemini-weekly': { remainingFraction: 0.75, observedAt: now - 10_000 } },
+          },
+        },
+      }),
+    );
+
+    // Syncing to Board B (bound to hashB) MUST NOT receive Account A's quota or emailHash!
+    const leakCheck = extractLocalSubscriptionQuota({ home: fakeHome, expectedEmailHash: hashB, now });
+    assert.equal(leakCheck, null, 'Account A quota must never leak into Board B');
+
+    // Syncing to Board A (bound to hashA) still receives Account A's quota via Priority 2!
+    const validA = extractLocalSubscriptionQuota({ home: fakeHome, expectedEmailHash: hashA, now });
+    assert.ok(validA);
+    assert.equal(validA.emailHash, hashA);
+    assert.equal(validA.buckets['gemini-weekly'].remainingFraction, 0.75);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
+  }
+});

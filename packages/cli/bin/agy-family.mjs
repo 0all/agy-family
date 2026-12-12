@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   buildSyncPayload,
   claimAutoSyncSlot,
+  detectLocalActiveAccountHash,
   extractEmailFromHookPayload,
   extractLocalSubscriptionQuota,
   fetchBoardSummary,
@@ -36,6 +37,7 @@ import {
   readMasterConfig,
   removeMasterConfig,
   requestWebLoginTicket,
+  sameBoardUrl,
   statusLineChainPath,
   syncLocalPricingCache,
   uninstallStatusLineTap,
@@ -43,12 +45,35 @@ import {
   writeMasterConfig,
 } from '../../core/src/index.mjs';
 import { openUrlInSystemBrowser } from '../src/browser.mjs';
-import { cancelPendingSync, drainPendingSync, wakePendingSync, withClientSyncLock } from '../src/pending-sync.mjs';
+import { drainPendingSync, wakePendingSync, withClientConfigLock, withClientSyncLock } from '../src/pending-sync.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
-import { assertCurrentClient, clientConfigDir as configBaseDir, joinFamilyBoard, maybeRefreshSyncBinding, expiredUsageNotice, recoveryLimitNotice, pushClientSync, readJsonSafe, writeJsonAtomic, writeLockStateFromSyncResult } from '../src/client-state.mjs';
+import {
+  assertCurrentClient,
+  cancelAllPendingSyncs,
+  clientConfigDir as configBaseDir,
+  expiredUsageNotice,
+  findMembershipBySelector,
+  getMembershipById,
+  getRootMembership,
+  joinFamilyBoard,
+  maybeRefreshSyncBinding,
+  pushClientSync,
+  readClientMemberships,
+  readJsonSafe,
+  reconcileUsageSinceState,
+  recoveryLimitNotice,
+  removeClientMembership,
+  resolveMembershipForAccount,
+  resolveMembershipStateDir,
+  updateMembershipRecord,
+  writeClientMemberships,
+  writeJsonAtomic,
+  writeLockStateFromSyncResult,
+} from '../src/client-state.mjs';
 import { formatCliVersionNotice, isVersionBlockedError, recordVersionBlockResult } from '../src/version-notice.mjs';
 import { startNodeServer } from '../../server-node/src/server.mjs';
 import {
+  detectHookSurface,
   handlePreInvocation,
   handleStop,
   inspectAntigravityIntegration,
@@ -85,24 +110,53 @@ function clientConfigPath(home = homedir()) {
   return join(configBaseDir(home), 'client.json');
 }
 
-function lastPayloadPath(home = homedir()) {
-  return join(configBaseDir(home), 'last-payload.json');
+function lastPayloadPath(home = homedir(), cfg = null) {
+  return join(resolveMembershipStateDir(home, cfg), 'last-payload.json');
 }
 
-function lastResultPath(home = homedir()) {
-  return join(configBaseDir(home), 'last-result.json');
+function lastResultPath(home = homedir(), cfg = null) {
+  return join(resolveMembershipStateDir(home, cfg), 'last-result.json');
 }
 
-function scanCachePath(home = homedir()) {
-  return join(configBaseDir(home), 'scan-cache.json');
+function scanCachePath(home = homedir(), cfg = null) {
+  return join(resolveMembershipStateDir(home, cfg), 'scan-cache.json');
 }
 
-function syncedHashesPath(home = homedir()) {
-  return join(configBaseDir(home), 'synced-hashes.json');
+function syncedHashesPath(home = homedir(), cfg = null) {
+  return join(resolveMembershipStateDir(home, cfg), 'synced-hashes.json');
 }
 
-function accountLedgerPath(home = homedir()) {
-  return join(configBaseDir(home), 'account-ledger.json');
+function accountLedgerPath(home = homedir(), cfg = null) {
+  return join(resolveMembershipStateDir(home, cfg), 'account-ledger.json');
+}
+
+async function resolveDefaultJoinedMembership({ home = homedir(), selector = '' } = {}) {
+  const state = readClientMemberships(home);
+  const { memberships, activeId } = state;
+  if (memberships.length === 0) return { state, membership: null, matched: false };
+  if (selector) {
+    const found = findMembershipBySelector(memberships, selector);
+    return { state, membership: found, matched: Boolean(found) };
+  }
+  if (memberships.length === 1) {
+    return { state, membership: memberships[0], matched: true };
+  }
+  const localAcct = readLocalActiveEmailHint({ home });
+  let activeHash = localAcct?.emailHash || '';
+  let activeBySource = null;
+  if (!activeHash) {
+    try {
+      const detected = await detectLocalActiveAccountHash({ home, clientKind: 'cli' });
+      activeHash = detected?.emailHash || '';
+      activeBySource = detected?.bySource || null;
+    } catch {
+      activeHash = '';
+    }
+  }
+  const res = resolveMembershipForAccount(memberships, { activeHash, activeBySource, surface: 'cli' });
+  if (res.membership) return { state, membership: res.membership, matched: res.matched };
+  const fallback = memberships.find((m) => m.id === activeId) || memberships[0];
+  return { state, membership: fallback, matched: false };
 }
 
 function writePrivateJson(filePath, obj) {
@@ -141,19 +195,20 @@ Overview & Quick Access:
   agy-family open [group] [--joined] [--link] [--readonly] [--ttl 60]
                                                 Open a family group board in your browser passwordlessly via a one-time CLI ticket
 
-Join a Family Group (Member):
-  agy-family join <agyfam://join?...> [--no-hook]
-                                                Join a Google Family Group board & enable /family in IDE + CLI
-  agy-family sync [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
-                                                Sync local usage and upload personal 5h/weekly quota (Cloud Code, same calls as Cockpit Tools)
-  agy-family trust-hosted [on|off|status]       Allow/disallow unverified Keychain-backed Orca/T3/ACP stores under bound-account mode
+Join a Family Group (Member — supports multiple bound family groups on one device):
+  agy-family join <agyfam://join?...> [--force] [--no-hook]
+                                                Join a Google Family Group board & enable /family in IDE + CLI (distinct bound emails coexist automatically)
+  agy-family sync [--group <name|index>] [--dry-run] [--watch] [--full] [--refresh-quota] [--no-probe] [--trust-hosted] [--quiet]
+                                                Sync local usage across all joined groups and upload personal 5h/weekly quota
+  agy-family trust-hosted [on|off|status] [--group <name|index>]
+                                                Allow/disallow unverified Keychain-backed Orca/T3/ACP stores under bound-account mode
   agy-family status [--period today|7d|cycle|30d] [--group <name|index>] [--url <url>] [--view-key <key>]
                                                 View your quota progress and family leaderboard
-  agy-family audit                              Inspect the exact last transmitted JSON payload
+  agy-family audit [group]                      Inspect the exact last transmitted JSON payload
   agy-family pricing [sync]                     View or sync 3-tier model pricing cache (models.dev / litellm)
   agy-family hook [on|off|status]               Manage Antigravity IDE + CLI /family command & Stop auto-sync hook
   agy-family update [--server]                  Upgrade agy-family CLI to latest & refresh hooks/skill (--server also upgrades cloud board)
-  agy-family leave                              Disconnect this device and delete local invite token
+  agy-family leave [group|--all]                Disconnect one or all joined family groups and delete local invite token(s)
   agy-family uninstall                          Remove hook, /family skill, and local credentials
 
 Host Your Own Board (Family Manager — supports multiple family groups):
@@ -163,7 +218,7 @@ Host Your Own Board (Family Manager — supports multiple family groups):
                                                 List, switch, link, or unlink hosted family group boards on this machine
   agy-family master [bind|sync|set|status|unlink] [--group <group>] [--email <gmail>] [--refresh]
                                                 Bind master account & auto-refresh live 5h / weekly quota on each sync (0 tokens, zero secrets)
-  agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--role member|manager]
+  agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <ISO|YYYY-MM-DD|none>] [--role member|manager]
                                                 Create a member and print their ready-to-paste one-line join command
   agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]
                                                 Start a self-hosted Node.js + SQLite board server locally or on a VPS
@@ -295,7 +350,9 @@ async function runMasterQuotaSync({
 
 function runSyncOnce(options) {
   if (options.dryRun) return uploadUsage(options);
-  return withClientSyncLock(options.home || homedir(), () => uploadUsage(options));
+  const home = options.home || homedir();
+  const stateDir = resolveMembershipStateDir(home, options.cfg);
+  return withClientSyncLock(home, () => uploadUsage(options), { stateDir });
 }
 
 async function uploadUsage({
@@ -308,8 +365,11 @@ async function uploadUsage({
   noProbe = false,
   forceQuota = false,
   trustHosted = false,
+  multiLabel = '',
   assertCurrent,
 } = {}) {
+  const stateDir = resolveMembershipStateDir(home, cfg);
+  const logPrefix = multiLabel ? `[${multiLabel}] ` : '';
   const checkSession = () => {
     if (!dryRun && cfg?.token) assertCurrentClient(cfg, home);
     assertCurrent?.();
@@ -318,6 +378,7 @@ async function uploadUsage({
   if (quiet && !dryRun && !assertCurrent) {
     const slot = claimAutoSyncSlot({
       home,
+      stateDir,
       alreadyClaimed: process.env.AGY_FAMILY_SYNC_CLAIMED === '1',
     });
     if (!slot.claimed) return null;
@@ -329,6 +390,7 @@ async function uploadUsage({
     try {
       personal = await syncPersonalAccountQuota({
         home,
+        stateDir,
         expectedEmailHash: cfg.expectedEmailHash || '',
         force: forceQuota,
       });
@@ -336,9 +398,9 @@ async function uploadUsage({
       personal = { captured: false, reason: 'network' };
     }
     if (!quiet && forceQuota) {
-      if (personal.captured) console.log('✓ Fetched personal subscription quota via Cloud Code.');
+      if (personal.captured) console.log(`${logPrefix}✓ Fetched personal subscription quota via Cloud Code.`);
       else if (personal.reason && personal.reason !== 'cache-fresh') {
-        console.log(`ℹ Cloud Code quota skipped (${personal.reason}).`);
+        console.log(`${logPrefix}ℹ Cloud Code quota skipped (${personal.reason}).`);
       }
     }
     const haveFresh = personal.captured || personal.reason === 'cache-fresh';
@@ -347,12 +409,12 @@ async function uploadUsage({
         const pRes = await probeLiveQuotaViaAgyCli({
           home,
           expectedEmailHash: cfg.expectedEmailHash || '',
-          minAgeMs: Math.max(60_000, resolveSyncIntervalSeconds({ home }) * 1000),
+          minAgeMs: Math.max(60_000, resolveSyncIntervalSeconds({ home, stateDir }) * 1000),
           force: forceQuota,
         });
         if (!quiet && forceQuota) {
-          if (pRes.captured) console.log('✓ Probed live family subscription quota via agy CLI.');
-          else if (!pRes.probed && pRes.reason !== 'cache-fresh') console.log(`ℹ Live quota probe skipped (${pRes.reason}).`);
+          if (pRes.captured) console.log(`${logPrefix}✓ Probed live family subscription quota via agy CLI.`);
+          else if (!pRes.probed && pRes.reason !== 'cache-fresh') console.log(`${logPrefix}ℹ Live quota probe skipped (${pRes.reason}).`);
         }
       } catch {
         // Usage sync still runs from the local cache.
@@ -360,9 +422,9 @@ async function uploadUsage({
     }
   }
 
-  const cache = readJsonSafe(scanCachePath(home));
-  const prevHashes = dryRun ? null : readJsonSafe(syncedHashesPath(home));
-  const prevLedger = readJsonSafe(accountLedgerPath(home));
+  const cache = readJsonSafe(scanCachePath(home, cfg));
+  const prevHashes = dryRun ? null : readJsonSafe(syncedHashesPath(home, cfg));
+  const prevLedger = readJsonSafe(accountLedgerPath(home, cfg));
 
   const { payload, scan, nextSyncedHashes, attributedHashes, nextAccountLedger, stats } = await buildSyncPayload({
     deviceId,
@@ -376,6 +438,8 @@ async function uploadUsage({
     trustHostedSources: Boolean(trustHosted || cfg.trustHostedSources),
     fullSync: dryRun || fullSync,
     lookbackDays,
+    usageSince: cfg.usageSince ?? null,
+    stateDir,
     refreshPersonalQuota: false,
     freshSystemCredential: dryRun || !quiet,
   });
@@ -400,29 +464,29 @@ async function uploadUsage({
     return null;
   }
 
-  writePrivateJson(scanCachePath(home), scan.nextCache);
+  writePrivateJson(scanCachePath(home, cfg), scan.nextCache);
   if (!cfg.url || !cfg.token) {
     throw new Error('Not joined to any family group yet. Run: agy-family join <agyfam://join?...>');
   }
 
   if (nextAccountLedger) {
-    writePrivateJson(accountLedgerPath(home), nextAccountLedger);
+    writePrivateJson(accountLedgerPath(home, cfg), nextAccountLedger);
   }
   let res;
   try {
     res = await pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes, scan, home, assertCurrent: checkSession });
   } catch (err) {
     if (isVersionBlockedError(err)) {
-      recordVersionBlockResult({ home, err });
+      recordVersionBlockResult({ home, stateDir, err });
     }
     throw err;
   }
   checkSession();
   const localSavedAt = Date.now();
-  writePrivateJson(lastResultPath(home), { ...res, localSavedAt });
+  writePrivateJson(lastResultPath(home, cfg), { ...res, localSavedAt });
   writeLockStateFromSyncResult(res, { cfg, home, now: localSavedAt });
-  rememberServerSyncInterval({ home, intervalSeconds: res?.syncIntervalSeconds });
-  if (res.usageSyncComplete) noteAutoSyncCompleted({ home });
+  rememberServerSyncInterval({ home, stateDir, intervalSeconds: res?.syncIntervalSeconds });
+  if (res.usageSyncComplete) noteAutoSyncCompleted({ home, stateDir });
   syncLocalPricingCache({ home, force: false }).catch(() => {});
 
   if (res?.member) {
@@ -431,31 +495,38 @@ async function uploadUsage({
     // Refuse silent downgrade from a bound family account to unbound (`""`); require explicit `agy-family join`.
     const nextExpected = serverExpected || prevExpected;
     const bindingChanged = Boolean(serverExpected && prevExpected && serverExpected !== prevExpected);
+    const hasServerUsageSince = Object.prototype.hasOwnProperty.call(res.member, 'usageSince');
+    const nextUsageSince = hasServerUsageSince
+      ? (res.member.usageSince !== null && res.member.usageSince !== undefined && Number.isFinite(Number(res.member.usageSince)) && Number(res.member.usageSince) > 0
+          ? Math.floor(Number(res.member.usageSince))
+          : null)
+      : cfg.usageSince;
+    const usageSinceChanged = hasServerUsageSince && (cfg.usageSince ?? null) !== (nextUsageSince ?? null);
     if (
       (res.member.id && cfg.memberId !== res.member.id) ||
-      nextExpected !== prevExpected
+      nextExpected !== prevExpected ||
+      usageSinceChanged
     ) {
       if (bindingChanged) {
-        rmSync(accountLedgerPath(home), { force: true });
-        rmSync(syncedHashesPath(home), { force: true });
+        rmSync(accountLedgerPath(home, cfg), { force: true });
+        rmSync(syncedHashesPath(home, cfg), { force: true });
       }
-      const updatedCfg = {
-        ...cfg,
+      if (usageSinceChanged) {
+        reconcileUsageSinceState(stateDir, cfg.usageSince, nextUsageSince);
+      }
+      updateMembershipRecord(home, cfg, {
         deviceId,
         memberId: res.member.id || cfg.memberId,
         memberName: res.member.name || cfg.memberName || '',
         expectedEmailHash: nextExpected,
-      };
-      writePrivateJson(clientConfigPath(home), updatedCfg);
-      cfg.memberId = updatedCfg.memberId;
-      cfg.memberName = updatedCfg.memberName;
-      cfg.expectedEmailHash = updatedCfg.expectedEmailHash;
+        ...(hasServerUsageSince ? { usageSince: nextUsageSince } : {}),
+      });
     }
   }
 
   if (!quiet) {
-    if (res.lowerBoundBucketCount) console.warn(recoveryLimitNotice(res.lowerBoundBucketCount));
-    if (res.expiredBucketCount) console.warn(expiredUsageNotice(res.expiredBucketCount));
+    if (res.lowerBoundBucketCount) console.warn(`${logPrefix}${recoveryLimitNotice(res.lowerBoundBucketCount)}`);
+    if (res.expiredBucketCount) console.warn(`${logPrefix}${expiredUsageNotice(res.expiredBucketCount, cfg)}`);
     const m = res.member || {};
     const verNotice = formatCliVersionNotice({
       localVersion: CLI_VERSION,
@@ -464,9 +535,9 @@ async function uploadUsage({
     });
     if (res.pausedByAccountMismatch || m.accountStatus === 'mismatch') {
       console.log(
-        `⏸ Paused sync as "${m.name || cfg.memberName || 'member'}": active Google account does not match your bound family email (non-family usage excluded).`,
+        `${logPrefix}⏸ Paused sync as "${m.name || cfg.memberName || 'member'}": active Google account does not match your bound family email (non-family usage excluded).`,
       );
-      if (verNotice) console.warn(verNotice);
+      if (verNotice) console.warn(`${logPrefix}${verNotice}`);
       return res;
     }
     const acctNote = m.accountStatus === 'verified' ? ' [✓ family account]' : '';
@@ -480,12 +551,12 @@ async function uploadUsage({
           ? `Estimated weekly limit used ${m.quotaUsedPct ?? 0}% (pool ${m.poolUsedPct ?? 0}% / quota ${m.quotaPct ?? 100}% · today ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`
           : `Today share ${m.sharePct ?? 0}% (quota ${m.quotaPct ?? 100}% · ref $${Number(m.dailyUsedUsd || 0).toFixed(2)})`;
     console.log(
-      `✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
+      `${logPrefix}✓ Synced ${res.acceptedBuckets}/${stats.totalBuckets} buckets (${payload.syncMode}) as "${m.name || cfg.memberName || 'member'}"${acctNote} · ${quotaSummary}`,
     );
     if (stats.skippedHostedDbs > 0) {
       const srcList = stats.skippedHostedSources.join(', ') || 'hosted';
       console.log(
-        `ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
+        `${logPrefix}ℹ Skipped ${stats.skippedHostedDbs} unverified hosted DB(s) (${srcList}) under bound-account mode. If you use your family account there, run "agy-family trust-hosted on".`,
       );
     }
     if (m.quotaStatus === 'over') {
@@ -494,15 +565,15 @@ async function uploadUsage({
         : m.quotaMode === 'subscription'
           ? `⚠ Weekly subscription limit (${m.quotaUsedPct ?? 0}% of your ${m.quotaPct ?? 100}% share) is over quota.`
           : `⚠ Usage share (${m.sharePct ?? 0}%) is above allocated family quota (${m.quotaPct ?? 100}%).`;
-      console.warn(msg);
+      console.warn(`${logPrefix}${msg}`);
     } else if (m.quotaStatus === 'warn') {
       const msg =
         m.quotaMode === 'subscription'
           ? `! Weekly subscription limit (${m.quotaUsedPct ?? 0}% of your ${m.quotaPct ?? 100}% share) is approaching quota.`
           : `! Usage share (${m.sharePct ?? 0}%) is approaching/exceeding allocated family quota (${m.quotaPct ?? 100}%).`;
-      console.warn(msg);
+      console.warn(`${logPrefix}${msg}`);
     }
-    if (verNotice) console.warn(verNotice);
+    if (verNotice) console.warn(`${logPrefix}${verNotice}`);
   }
   return res;
 }
@@ -543,7 +614,6 @@ async function runHookCommand(eventArg) {
       }
 
       const statusLinePushIntervalMs = Math.max(15_000, resolveSyncIntervalSeconds({ home }) * 1000);
-      const idleCoverageHeartbeatMs = Math.max(10 * 60_000, statusLinePushIntervalMs);
       if (capturedRes.matchedMaster) {
         try {
           const throttlePath = join(configBaseDir(home), 'last-master-push.json');
@@ -561,32 +631,43 @@ async function runHookCommand(eventArg) {
         } catch {}
       }
       // Keep enrolled devices' coverage timestamp (`usageThroughAt`) fresh even while idle
-      // (including the family manager when also joined as a member, so active laptops don't stall reconciliation).
+      // across all joined memberships (including the family manager when also joined as a member).
       try {
-        const clientCfg = readJsonSafe(clientConfigPath(home));
-        const expectedHash = String(clientCfg?.expectedEmailHash || '').trim().toLowerCase();
-        const capturedHash = String(capturedRes.emailHash || '').trim().toLowerCase();
-        const memberMatches = Boolean(
-          clientCfg?.url &&
-            clientCfg?.token &&
-            (!expectedHash || !capturedHash || capturedHash === expectedHash),
-        );
-        if (memberMatches) {
+        const { memberships } = readClientMemberships(home);
+        const capturedHash = normalizeSha256Hex(capturedRes.emailHash || '');
+        for (const clientCfg of memberships) {
+          const expectedHash = normalizeSha256Hex(clientCfg?.expectedEmailHash || '');
+          const memberMatches = Boolean(
+            clientCfg?.url &&
+              clientCfg?.token &&
+              (!expectedHash || !capturedHash || capturedHash === expectedHash),
+          );
+          if (!memberMatches) continue;
+          const mStateDir = resolveMembershipStateDir(home, clientCfg);
+          const mPushIntervalMs = Math.max(15_000, resolveSyncIntervalSeconds({ home, stateDir: mStateDir }) * 1000);
+          const mIdleHeartbeatMs = Math.max(10 * 60_000, mPushIntervalMs);
           const hasFreshMemberQuota = Boolean(
             capturedRes.captured &&
               !capturedRes.matchedMaster &&
               (!expectedHash || (capturedHash && capturedHash === expectedHash)),
           );
           const throttlePath = join(
-            configBaseDir(home),
+            mStateDir,
             hasFreshMemberQuota ? 'last-member-quota-push.json' : 'last-idle-coverage-push.json',
           );
-          const minGapMs = hasFreshMemberQuota ? statusLinePushIntervalMs : idleCoverageHeartbeatMs;
+          const minGapMs = hasFreshMemberQuota ? mPushIntervalMs : mIdleHeartbeatMs;
           const prev = readJsonSafe(throttlePath);
           const now = Date.now();
           if (!prev?.ts || now - Number(prev.ts) >= minGapMs) {
             writePrivateJson(throttlePath, { ts: now });
-            const child = spawn(process.execPath, [THIS_CLI_PATH, 'sync', '--quiet', '--no-probe'], {
+            const spawnArgs = [
+              THIS_CLI_PATH,
+              'sync',
+              '--quiet',
+              '--no-probe',
+              ...(memberships.length > 1 && clientCfg.id ? ['--group', clientCfg.id] : []),
+            ];
+            const child = spawn(process.execPath, spawnArgs, {
               detached: true,
               stdio: 'ignore',
               windowsHide: true,
@@ -624,7 +705,7 @@ async function runHookCommand(eventArg) {
       const hookEmail = extractEmailFromHookPayload(payload);
       if (hookEmail) {
         const h = hashEmailSha256(hookEmail);
-        if (h) writeActiveAccountCache(h, { home: homedir(), slot: 'cli', source: 'hook' });
+        if (h) writeActiveAccountCache(h, { home: homedir(), slot: detectHookSurface(payload), source: 'hook' });
       }
       const response = handleStop({
         home: homedir(),
@@ -641,9 +722,36 @@ async function runHookCommand(eventArg) {
   }
 }
 
-async function performJoin({ rawInvite, noHook = false }) {
-  const next = await joinFamilyBoard(rawInvite);
-  console.log(`✓ Saved invite for "${next.memberName || 'member'}" -> ${next.url}`);
+async function performJoin({ rawInvite, noHook = false, force = false }) {
+  let next;
+  try {
+    next = await joinFamilyBoard(rawInvite, { forceReplace: force });
+  } catch (err) {
+    if (err?.code === 'MEMBERSHIP_CONFLICT' && !force && process.stdin.isTTY && process.stdout.isTTY) {
+      console.warn(`\n⚠ ${err.message}`);
+      const answer = await promptText({ message: '是否覆盖替换冲突的旧家庭组？输入 yes 确认，留空取消', defaultValue: '' });
+      if (answer && /^(y|yes)$/i.test(answer.trim())) {
+        next = await joinFamilyBoard(rawInvite, { forceReplace: true });
+      } else {
+        console.log('已取消加入，现有家庭组配置未改动。');
+        return null;
+      }
+    } else {
+      throw err;
+    }
+  }
+  const actionTag =
+    next.joinAction === 'added'
+      ? ` (added group #${next.totalMemberships}; distinct bound emails coexist automatically)`
+      : next.joinAction === 'replaced'
+        ? ' (replaced previous conflicting group)'
+        : next.joinAction === 'updated'
+          ? ' (updated existing group)'
+          : '';
+  console.log(`✓ Saved invite for "${next.memberName || 'member'}" -> ${next.url}${actionTag}`);
+  if (next.totalMemberships > 1) {
+    console.log(`  Joined Groups : ${next.totalMemberships} groups on this device (run "agy-family ls" to inspect)`);
+  }
 
   if (!noHook) {
     const info = installAntigravityIntegration({
@@ -742,9 +850,16 @@ async function main() {
   const cmd = args[0] || 'help';
 
   if (cmd === 'drain-pending') {
+    const membershipId = args[2] || '';
+    const resolveDrainCfg = () =>
+      inspectAntigravityIntegration().hookEnabled &&
+      (membershipId ? getMembershipById(homedir(), membershipId) : getRootMembership(homedir()));
+    const initCfg = membershipId ? getMembershipById(homedir(), membershipId) : getRootMembership(homedir());
+    const stateDir = membershipId ? resolveMembershipStateDir(homedir(), initCfg) : configBaseDir(homedir());
     await drainPendingSync({
+      stateDir,
       worker: args[1],
-      getConfig: () => inspectAntigravityIntegration().hookEnabled && readJsonSafe(clientConfigPath()),
+      getConfig: resolveDrainCfg,
       sync: async (cfg, assertCurrent) => {
         assertCurrent();
         if (readMasterConfig() && readHostConfig()?.adminKey) {
@@ -759,8 +874,20 @@ async function main() {
   // The first hook or CLI invocation can resume its saved work, even without a new Stop.
   if (!(cmd === 'sync' && args.includes('--dry-run')) && !['join', 'leave', 'uninstall', 'hook'].includes(cmd) && !(cmd === 'hook-run' && args[1] === 'stop')) {
     try {
-      if (existsSync(join(configBaseDir(), 'pending-sync.db')) && inspectAntigravityIntegration().hookEnabled) {
-        wakePendingSync({ home: homedir(), cfg: readJsonSafe(clientConfigPath()), cliPath: THIS_CLI_PATH });
+      if (inspectAntigravityIntegration().hookEnabled) {
+        const { memberships } = readClientMemberships();
+        for (const m of memberships) {
+          const mDir = resolveMembershipStateDir(homedir(), m);
+          if (existsSync(join(mDir, 'pending-sync.db'))) {
+            wakePendingSync({
+              home: homedir(),
+              cfg: m,
+              stateDir: mDir,
+              membershipId: m.id,
+              cliPath: THIS_CLI_PATH,
+            });
+          }
+        }
       }
     } catch { /* Recovery must not interrupt the foreground command. */ }
   }
@@ -781,32 +908,57 @@ async function main() {
 
   if (cmd === 'join') {
     const noHook = args.includes('--no-hook');
-    const inviteParts = args.slice(1).filter((a) => !a.startsWith('--'));
+    const force = args.includes('--force') || args.includes('-f');
+    const inviteParts = args.slice(1).filter((a) => !a.startsWith('--') && a !== '-f');
     const raw = inviteParts.join(' ').trim();
     if (!raw) {
-      console.error('Usage: agy-family join <agyfam://join?...> [--no-hook]');
+      console.error('Usage: agy-family join <agyfam://join?...> [--force] [--no-hook]');
       process.exit(1);
     }
-    await performJoin({ rawInvite: raw, noHook });
+    await performJoin({ rawInvite: raw, noHook, force });
     return;
   }
 
   if (cmd === 'trust-hosted') {
-    const action = (args[1] || 'status').toLowerCase();
-    const cfg = getOrCreateClientConfig();
-    if (action === 'on' || action === 'enable' || action === 'true') {
-      const next = { ...cfg, trustHostedSources: true };
-      writePrivateJson(clientConfigPath(), next);
-      console.log('✓ Enabled trustHostedSources: Keychain-backed Orca/T3/ACP stores will follow your active account attribution ledger.');
+    const action = (args[1] && !args[1].startsWith('--') ? args[1] : 'status').toLowerCase();
+    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
+    const state = readClientMemberships();
+    if (action === 'on' || action === 'enable' || action === 'true' || action === 'off' || action === 'disable' || action === 'false') {
+      const enabled = action === 'on' || action === 'enable' || action === 'true';
+      withClientConfigLock(homedir(), () => {
+        const curState = readClientMemberships();
+        if (curState.memberships.length === 0) {
+          const cfg = getOrCreateClientConfig();
+          writePrivateJson(clientConfigPath(), { ...cfg, trustHostedSources: enabled });
+        } else if (groupSelector) {
+          const target = findMembershipBySelector(curState.memberships, groupSelector);
+          if (!target) {
+            console.error(`Joined family group not found: "${groupSelector}". Run "agy-family ls" to see joined groups.`);
+            process.exit(1);
+          }
+          updateMembershipRecord(homedir(), target, { trustHostedSources: enabled });
+        } else {
+          const nextMemberships = curState.memberships.map((m) => ({ ...m, trustHostedSources: enabled }));
+          writeClientMemberships(homedir(), { ...curState, trustHostedSources: enabled, memberships: nextMemberships });
+        }
+      });
+      console.log(
+        enabled
+          ? '✓ Enabled trustHostedSources: Keychain-backed Orca/T3/ACP stores will follow your active account attribution ledger.'
+          : '✓ Disabled trustHostedSources: only token-verified hosted stores will be included under bound-account mode.',
+      );
       return;
     }
-    if (action === 'off' || action === 'disable' || action === 'false') {
-      const next = { ...cfg, trustHostedSources: false };
-      writePrivateJson(clientConfigPath(), next);
-      console.log('✓ Disabled trustHostedSources: only token-verified hosted stores will be included under bound-account mode.');
+    if (groupSelector) {
+      const target = findMembershipBySelector(state.memberships, groupSelector);
+      if (!target) {
+        console.error(`Joined family group not found: "${groupSelector}". Run "agy-family ls" to see joined groups.`);
+        process.exit(1);
+      }
+      console.log(`trustHostedSources (${target.boardTitle || target.url}): ${target.trustHostedSources ? 'on' : 'off'}`);
       return;
     }
-    console.log(`trustHostedSources: ${cfg.trustHostedSources ? 'on' : 'off'}`);
+    console.log(`trustHostedSources: ${state.trustHostedSources ? 'on' : 'off'}`);
     return;
   }
 
@@ -818,42 +970,73 @@ async function main() {
     const refreshQuota = args.includes('--refresh-quota') || args.includes('--refresh');
     const noProbe = args.includes('--no-probe');
     const trustHosted = args.includes('--trust-hosted');
+    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
     const daysIdx = args.indexOf('--days');
     const lookbackDays = daysIdx >= 0 ? Number(args[daysIdx + 1]) || 31 : 31;
     if (args.includes('--interval') && !quiet) {
       console.log('Sync interval is set on the family board. Local --interval is ignored.');
     }
 
-    const cfg = dryRun ? readJsonSafe(clientConfigPath()) || {} : getOrCreateClientConfig();
-    const hasMasterHost = Boolean(readMasterConfig() && readHostConfig()?.url && readHostConfig()?.adminKey);
-    const hasMemberClient = Boolean(cfg.url && cfg.token);
+    const resolveSyncTargets = async () => {
+      const state = readClientMemberships();
+      if (groupSelector) {
+        const picked = findMembershipBySelector(state.memberships, groupSelector);
+        if (!picked) {
+          throw new Error(`Joined family group not found: "${groupSelector}". Run "agy-family ls" to see joined groups.`);
+        }
+        return [picked];
+      }
+      if (dryRun) {
+        const { membership } = await resolveDefaultJoinedMembership();
+        return [membership || readJsonSafe(clientConfigPath()) || {}];
+      }
+      const valid = state.memberships.filter((m) => m.url && m.token);
+      if (valid.length > 0) return valid;
+      return [getOrCreateClientConfig()];
+    };
 
     const runTick = async (isFirst) => {
       const forceProbeNow = Boolean(isFirst && refreshQuota);
-      if (!dryRun && hasMasterHost) {
+      const targets = await resolveSyncTargets();
+      const activeHost = readHostConfig();
+      const hasMasterHost = Boolean(readMasterConfig() && activeHost?.url && activeHost?.adminKey);
+      const hasMemberClient = targets.some((t) => Boolean(t?.url && t?.token));
+      const masterAppliesToSync =
+        hasMasterHost &&
+        (!groupSelector || targets.some((t) => sameBoardUrl(t?.url, activeHost?.url)));
+
+      if (!dryRun && masterAppliesToSync) {
         try {
           await runMasterQuotaSync({ quiet, refresh: forceProbeNow, noProbe });
         } catch (err) {
           if (!quiet) console.error(`Master quota sync error: ${err.message}`);
         }
       }
-      if (dryRun || hasMemberClient || !hasMasterHost) {
-        try {
-          await runSyncOnce({
-            cfg,
-            dryRun,
-            fullSync: isFirst && fullSync,
-            quiet,
-            lookbackDays,
-            noProbe,
-            forceQuota: forceProbeNow,
-            trustHosted,
-          });
-        } catch (err) {
-          // If this machine is also syncing master quota, don't fail the whole tick on a revoked member token.
-          if (hasMasterHost && quiet) return;
-          throw err;
+      if (dryRun || hasMemberClient || !masterAppliesToSync) {
+        let firstErr = null;
+        for (const targetCfg of targets) {
+          const multiLabel = targets.length > 1 ? sanitizeCliText(targetCfg.boardTitle || targetCfg.id || targetCfg.url, 32) : '';
+          try {
+            await runSyncOnce({
+              cfg: targetCfg,
+              dryRun,
+              fullSync: isFirst && fullSync,
+              quiet,
+              lookbackDays,
+              noProbe,
+              forceQuota: forceProbeNow,
+              trustHosted,
+              multiLabel,
+            });
+          } catch (err) {
+            // If this machine is also syncing master quota, don't fail the whole tick on a revoked member token.
+            if (masterAppliesToSync && quiet && targets.length === 1) return;
+            if (targets.length === 1) throw err;
+            if (!firstErr) firstErr = err;
+            if (!quiet) console.error(`[${multiLabel}] Sync error: ${err.message}`);
+          }
         }
+        if (firstErr && !quiet) throw firstErr;
       }
     };
 
@@ -861,7 +1044,14 @@ async function main() {
     if (watch && !dryRun) {
       let announced = 0;
       const armWatch = () => {
-        const sec = resolveSyncIntervalSeconds();
+        const liveState = readClientMemberships();
+        const liveTargets = groupSelector
+          ? [findMembershipBySelector(liveState.memberships, groupSelector)].filter(Boolean)
+          : liveState.memberships;
+        const intervals = liveTargets
+          .filter((t) => t?.url && t?.token)
+          .map((t) => resolveSyncIntervalSeconds({ stateDir: resolveMembershipStateDir(homedir(), t) }));
+        const sec = intervals.length > 0 ? Math.min(...intervals) : resolveSyncIntervalSeconds();
         if (!quiet && sec !== announced) {
           announced = sec;
           console.log(`Watching local usage every ${sec}s with delta sync (Ctrl+C to stop)...`);
@@ -920,7 +1110,13 @@ async function main() {
   }
 
   if (cmd === 'audit') {
-    const last = readJsonSafe(lastPayloadPath());
+    const groupSelector = readFlag(args, '--group') || readFlag(args, '--host') || (args[1] && !args[1].startsWith('--') ? args[1] : '');
+    const { membership } = await resolveDefaultJoinedMembership({ selector: groupSelector });
+    if (groupSelector && !membership) {
+      console.error(`Joined family group not found: "${groupSelector}". Run "agy-family ls" to see joined groups.`);
+      process.exit(1);
+    }
+    const last = readJsonSafe(lastPayloadPath(homedir(), membership));
     if (!last) {
       console.log('No payload has been synced from this device yet. Run "agy-family sync --dry-run" to preview.');
       return;
@@ -959,7 +1155,7 @@ async function main() {
     const asJson = args.includes('--json');
 
     const reg = readHostsRegistry();
-    const clientCfg = readJsonSafe(clientConfigPath());
+    const { memberships } = readClientMemberships();
     const localAcct = readLocalActiveEmailHint();
     const mCfg = readMasterConfig();
     const hookSt = inspectAntigravityIntegration();
@@ -1022,52 +1218,58 @@ async function main() {
       }),
     );
 
-    const joinedUrl = String(clientCfg?.url || '').replace(/\/+$/, '');
-    const matchedHosted = joinedUrl ? hostInfos.find((h) => h.url === joinedUrl) || null : null;
-    let joinedBoard = null;
-    let joinedFetchError = null;
-    if (!offline && joinedUrl && clientCfg?.token && !matchedHosted) {
-      try {
-        joinedBoard = await fetchBoardSummary({
+    const joinedInfos = await Promise.all(
+      memberships.map(async (mCfgItem, idx) => {
+        const joinedUrl = String(mCfgItem.url || '').replace(/\/+$/, '');
+        const matchedHosted = joinedUrl ? hostInfos.find((h) => sameBoardUrl(h.url, joinedUrl)) || null : null;
+        let joinedBoard = null;
+        let joinedFetchError = null;
+        if (!offline && joinedUrl && mCfgItem.token && !matchedHosted) {
+          try {
+            joinedBoard = await fetchBoardSummary({
+              url: joinedUrl,
+              token: mCfgItem.token,
+              viewKey: mCfgItem.viewKey || '',
+              period: 'today',
+              timeoutMs: 6_000,
+            });
+          } catch (err) {
+            joinedFetchError = err?.message || 'unreachable';
+          }
+        }
+        const joinedMemberLive =
+          matchedHosted?.members?.find((m) => (mCfgItem.memberId && m.id === mCfgItem.memberId) || (mCfgItem.memberName && m.name === mCfgItem.memberName)) ||
+          joinedBoard?.members?.find((m) => (mCfgItem.memberId && m.id === mCfgItem.memberId) || (mCfgItem.memberName && m.name === mCfgItem.memberName)) ||
+          null;
+        let joinedAccountMatch = 'unbound';
+        if (mCfgItem.expectedEmailHash) {
+          if (!localAcct?.emailHash) joinedAccountMatch = 'unknown';
+          else joinedAccountMatch = localAcct.emailHash === mCfgItem.expectedEmailHash ? 'matched' : 'mismatch';
+        }
+        return {
+          index: idx + 1,
+          id: mCfgItem.id,
           url: joinedUrl,
-          token: clientCfg.token,
-          viewKey: clientCfg.viewKey || '',
-          period: 'today',
-          timeoutMs: 6_000,
-        });
-      } catch (err) {
-        joinedFetchError = err?.message || 'unreachable';
-      }
-    }
-
-    const joinedMemberLive =
-      matchedHosted?.members?.find((m) => (clientCfg?.memberId && m.id === clientCfg.memberId) || (clientCfg?.memberName && m.name === clientCfg.memberName)) ||
-      joinedBoard?.members?.find((m) => (clientCfg?.memberId && m.id === clientCfg.memberId) || (clientCfg?.memberName && m.name === clientCfg.memberName)) ||
-      null;
-
-    let joinedAccountMatch = 'unbound';
-    if (clientCfg?.expectedEmailHash) {
-      if (!localAcct?.emailHash) joinedAccountMatch = 'unknown';
-      else joinedAccountMatch = localAcct.emailHash === clientCfg.expectedEmailHash ? 'matched' : 'mismatch';
-    }
-
-    const joinedInfo = clientCfg?.url
-      ? {
-          url: joinedUrl,
-          boardTitle: matchedHosted?.boardTitle || joinedBoard?.boardTitle || clientCfg.boardTitle || '',
+          boardTitle: matchedHosted?.boardTitle || joinedBoard?.boardTitle || mCfgItem.boardTitle || '',
           sameAsHostedIndex: matchedHosted?.index || null,
           sameAsHostedId: matchedHosted?.id || null,
-          memberId: clientCfg.memberId || '',
-          memberName: joinedMemberLive?.name || clientCfg.memberName || '',
+          memberId: mCfgItem.memberId || '',
+          memberName: joinedMemberLive?.name || mCfgItem.memberName || '',
           role: joinedMemberLive?.role || '',
           emailHint: joinedMemberLive?.emailHint || '',
           online: joinedMemberLive ? Boolean(joinedMemberLive.online) : null,
           accountMatch: joinedAccountMatch,
-          hasExpectedEmailHash: Boolean(clientCfg.expectedEmailHash),
-          deviceId: clientCfg.deviceId || '',
+          hasExpectedEmailHash: Boolean(mCfgItem.expectedEmailHash),
+          usageSince: mCfgItem.usageSince ?? null,
+          deviceId: mCfgItem.deviceId || '',
           fetchError: joinedFetchError,
-        }
-      : null;
+        };
+      }),
+    );
+    const joinedInfo =
+      joinedInfos.find((j) => j.accountMatch === 'matched') ||
+      joinedInfos[0] ||
+      null;
 
     if (asJson) {
       console.log(
@@ -1079,6 +1281,7 @@ async function main() {
               : null,
             hosted: hostInfos,
             joined: joinedInfo,
+            joinedGroups: joinedInfos,
             masterBinding: mCfg
               ? { maskedEmail: mCfg.maskedEmail || '', tapInstalled: tapSt.installed, tapChained: tapSt.chained }
               : null,
@@ -1152,29 +1355,46 @@ async function main() {
       }
     }
 
-    console.log('\n👥 我加入的家庭组 (Joined Group):');
-    if (!joinedInfo) {
+    console.log(`\n👥 我加入的家庭组 (Joined Groups — ${joinedInfos.length}):`);
+    if (joinedInfos.length === 0) {
       console.log('   (暂未加入 — 运行 "agy-family join <邀请码>" 加入家庭组)');
     } else {
-      const sameTag = joinedInfo.sameAsHostedIndex
-        ? `  (同我管理的家庭组 [${joinedInfo.sameAsHostedIndex}] ${joinedInfo.sameAsHostedId})`
-        : '';
-      console.log(`   网址   : ${joinedInfo.url}${sameTag}`);
-      if (joinedInfo.boardTitle) console.log(`   看板   : ${joinedInfo.boardTitle}`);
-      const roleTag = joinedInfo.role === 'manager' ? ' [主号]' : joinedInfo.role ? ' [成员]' : '';
-      const onlineTag = joinedInfo.online === true ? ' · online' : joinedInfo.online === false ? ' · offline' : '';
-      console.log(`   成员   : ${joinedInfo.memberName || '(已绑定)'}${roleTag}${onlineTag}`);
-      if (joinedInfo.emailHint || joinedInfo.hasExpectedEmailHash) {
-        const matchLabel =
-          joinedInfo.accountMatch === 'matched'
-            ? '✓ 与本机当前账号匹配'
-            : joinedInfo.accountMatch === 'mismatch'
-              ? `⚠ 与本机当前账号(${localAcct?.email || localAcct?.maskedEmail || '未知'})不匹配，已暂停上报`
-              : '已绑定 SHA-256 邮箱';
-        console.log(`   绑定号 : ${joinedInfo.emailHint ? `${joinedInfo.emailHint} · ` : ''}${matchLabel}`);
+      for (const ji of joinedInfos) {
+        const sameTag = ji.sameAsHostedIndex
+          ? `  (同我管理的家庭组 [${ji.sameAsHostedIndex}] ${ji.sameAsHostedId})`
+          : '';
+        const matchBadge =
+          ji.accountMatch === 'matched'
+            ? ' [✓ 当前账号匹配]'
+            : ji.accountMatch === 'mismatch'
+              ? ' [⏸ 非当前账号 · 免计]'
+              : '';
+        if (joinedInfos.length > 1) {
+          console.log(`   [${ji.index}] ${ji.boardTitle || ji.url}${matchBadge}${sameTag}`);
+          console.log(`       网址   : ${ji.url}`);
+        } else {
+          console.log(`   网址   : ${ji.url}${sameTag}`);
+          if (ji.boardTitle) console.log(`   看板   : ${ji.boardTitle}`);
+        }
+        const pad = joinedInfos.length > 1 ? '       ' : '   ';
+        const roleTag = ji.role === 'manager' ? ' [主号]' : ji.role ? ' [成员]' : '';
+        const onlineTag = ji.online === true ? ' · online' : ji.online === false ? ' · offline' : '';
+        console.log(`${pad}成员   : ${ji.memberName || '(已绑定)'}${roleTag}${onlineTag}`);
+        if (ji.emailHint || ji.hasExpectedEmailHash) {
+          const matchLabel =
+            ji.accountMatch === 'matched'
+              ? '✓ 与本机当前账号匹配'
+              : ji.accountMatch === 'mismatch'
+                ? `⏸ 与本机当前账号(${localAcct?.email || localAcct?.maskedEmail || '未知'})不匹配，已免计`
+                : '已绑定 SHA-256 邮箱';
+          console.log(`${pad}绑定号 : ${ji.emailHint ? `${ji.emailHint} · ` : ''}${matchLabel}`);
+        }
+        if (ji.usageSince) {
+          console.log(`${pad}起计   : ${new Date(ji.usageSince).toLocaleString()}`);
+        }
+        if (ji.deviceId) console.log(`${pad}设备ID : ${ji.deviceId}`);
+        if (ji.fetchError) console.log(`${pad}状态   : 无法连接 (${ji.fetchError})`);
       }
-      if (joinedInfo.deviceId) console.log(`   设备ID : ${joinedInfo.deviceId}`);
-      if (joinedInfo.fetchError) console.log(`   状态   : 无法连接 (${joinedInfo.fetchError})`);
     }
 
     console.log('\n⚙ 本地自动化:');
@@ -1228,19 +1448,32 @@ async function main() {
     }
     const groupSelector = groupFlag || groupPositional;
 
+    const { state: openClientState, membership: defaultJoined } = await resolveDefaultJoinedMembership();
+    const allJoined = openClientState.memberships;
+
     let selectedHost = null;
+    let selectedJoined = null;
     if (groupSelector) {
-      selectedHost = resolveHostEntry(groupSelector);
-      if (!selectedHost) {
-        console.error(`Hosted family group not found: "${groupSelector}". Run "agy-family ls" to see all family groups.`);
+      if (openJoined) {
+        selectedJoined = findMembershipBySelector(allJoined, groupSelector);
+      } else {
+        selectedHost = resolveHostEntry(groupSelector);
+        if (!selectedHost) {
+          selectedJoined = findMembershipBySelector(allJoined, groupSelector);
+        }
+      }
+      if (!selectedHost && !selectedJoined) {
+        console.error(`Family group not found: "${groupSelector}". Run "agy-family ls" to see all family groups.`);
         process.exit(1);
       }
     } else if (!openJoined) {
       selectedHost = resolveHostEntry('');
     }
+    if (!selectedJoined) {
+      selectedJoined = defaultJoined;
+    }
 
-    const cfg = getOrCreateClientConfig();
-    const targetUrl = (urlOverride || (openJoined ? cfg?.url : selectedHost?.url || cfg?.url) || '').replace(/\/+$/, '');
+    const targetUrl = (urlOverride || (openJoined ? selectedJoined?.url : selectedHost?.url || selectedJoined?.url) || '').replace(/\/+$/, '');
     if (!targetUrl) {
       console.error(
         openJoined
@@ -1250,7 +1483,7 @@ async function main() {
       process.exit(1);
     }
 
-    const saved = savedBoardCredentials(targetUrl, { host: selectedHost, client: cfg });
+    const saved = savedBoardCredentials(targetUrl, { host: selectedHost, clients: allJoined, client: selectedJoined });
 
     const res = await requestWebLoginTicket({
       url: targetUrl,
@@ -1278,33 +1511,41 @@ async function main() {
       console.log(`One-time login link (${roleLabel}, valid ${res.expiresInSec}s, single use):`);
       console.log(res.enterUrl);
     }
-    const lastResOpen = readJsonSafe(lastResultPath());
-    const openVerNotice = formatCliVersionNotice({
-      localVersion: CLI_VERSION,
-      serverVersion: lastResOpen?.serverVersion || '',
-      minClientVersion: lastResOpen?.minClientVersion || '',
-      blockedByMinVersion: Boolean(lastResOpen?.blockedByMinVersion),
-    });
+    const matchedOpenJoined =
+      selectedJoined && sameBoardUrl(selectedJoined.url, targetUrl)
+        ? selectedJoined
+        : allJoined.find((m) => sameBoardUrl(m.url, targetUrl)) || null;
+    const lastResOpen = matchedOpenJoined ? readJsonSafe(lastResultPath(homedir(), matchedOpenJoined)) : null;
+    const openVerNotice = lastResOpen
+      ? formatCliVersionNotice({
+          localVersion: CLI_VERSION,
+          serverVersion: lastResOpen.serverVersion || '',
+          minClientVersion: lastResOpen.minClientVersion || '',
+          blockedByMinVersion: Boolean(lastResOpen.blockedByMinVersion),
+        })
+      : '';
     if (openVerNotice) console.warn(openVerNotice);
     return;
   }
 
   if (cmd === 'status') {
-    const cfg = getOrCreateClientConfig();
     const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
-    const host = groupSelector ? resolveHostEntry(groupSelector) : resolveHostEntry('');
-    if (groupSelector && !host) {
-      console.error(`Hosted family group not found: "${groupSelector}". Run "agy-family ls" to see all family groups.`);
+    const { state: statusClientState, membership: defaultJoined } = await resolveDefaultJoinedMembership();
+    const allJoined = statusClientState.memberships;
+    let host = groupSelector ? resolveHostEntry(groupSelector) : resolveHostEntry('');
+    let selectedJoined = groupSelector ? findMembershipBySelector(allJoined, groupSelector) : defaultJoined;
+    if (groupSelector && !host && !selectedJoined) {
+      console.error(`Family group not found: "${groupSelector}". Run "agy-family ls" to see all family groups.`);
       process.exit(1);
     }
-    const targetUrl = readFlag(args, '--url') || (groupSelector ? host?.url : cfg.url || host?.url) || '';
+    const targetUrl = readFlag(args, '--url') || (groupSelector ? (host?.url || selectedJoined?.url) : (selectedJoined?.url || host?.url)) || '';
     if (!targetUrl) {
       console.error('Not joined to any family group yet. Run: agy-family join <agyfam://join?...>');
       process.exit(1);
     }
     const pIdx = args.indexOf('--period');
     const period = pIdx >= 0 ? args[pIdx + 1] || 'today' : 'today';
-    const saved = savedBoardCredentials(targetUrl, { host, client: cfg });
+    const saved = savedBoardCredentials(targetUrl, { host, clients: allJoined, client: selectedJoined });
     const viewKey = readFlag(args, '--view-key') || saved.viewKey;
     const adminKey = readFlag(args, '--admin-key') || saved.adminKey;
     if (!viewKey && !saved.token && !adminKey) throw new Error('No credentials for this board. Join it or pass --view-key.');
@@ -1359,9 +1600,13 @@ async function main() {
         console.log(`    ${sanitizeCliText(dev.tag, 12)} · usage synced through ${dev.usageThroughAt ? new Date(dev.usageThroughAt).toLocaleString() : 'unknown'}`);
       }
     }
-    const lastResStatus = readJsonSafe(lastResultPath());
+    const matchedStatusJoined =
+      selectedJoined && sameBoardUrl(selectedJoined.url, targetUrl)
+        ? selectedJoined
+        : allJoined.find((m) => sameBoardUrl(m.url, targetUrl)) || null;
+    const lastResStatus = matchedStatusJoined ? readJsonSafe(lastResultPath(homedir(), matchedStatusJoined)) : null;
     if (lastResStatus?.lowerBoundBucketCount) console.warn(recoveryLimitNotice(lastResStatus.lowerBoundBucketCount));
-    if (lastResStatus?.expiredBucketCount) console.warn(expiredUsageNotice(lastResStatus.expiredBucketCount));
+    if (lastResStatus?.expiredBucketCount) console.warn(expiredUsageNotice(lastResStatus.expiredBucketCount, matchedStatusJoined));
     const statusVerNotice = formatCliVersionNotice({
       localVersion: CLI_VERSION,
       serverVersion: board.serverVersion || lastResStatus?.serverVersion || '',
@@ -1373,32 +1618,38 @@ async function main() {
   }
 
   if (cmd === 'leave') {
-    cancelPendingSync();
-    const cfgDir = configBaseDir();
-    for (const f of [
-      'client.json',
-      'synced-hashes.json',
-      'pending-buckets.json',
-      'replay-totals.json',
-      'expired-buckets.json',
-      'account-ledger.json',
-      'last-result.json',
-      'last-payload.json',
-      'last-reminder.json',
-      'last-version-reminder.json',
-    ]) {
-      rmSync(join(cfgDir, f), { force: true });
+    const leaveAll = args.includes('--all') || args.includes('all');
+    const selector = readFlag(args, '--group') || (args[1] && !args[1].startsWith('--') && args[1].toLowerCase() !== 'all' ? args[1] : '');
+    const res = removeClientMembership(homedir(), selector, { all: leaveAll });
+    if (res.ambiguous) {
+      console.error(`This device is joined to ${res.remaining.length} family groups. Specify which group to leave or pass "--all":`);
+      res.remaining.forEach((m, idx) => {
+        console.error(`  [${idx + 1}] ${m.boardTitle || m.url} (${m.memberName || m.id}) — ${m.url}`);
+      });
+      console.error('\nExamples:\n  agy-family leave 2\n  agy-family leave --all');
+      process.exit(1);
     }
-    console.log('✓ Disconnected from family group and removed local invite token.');
+    if (res.notFound) {
+      console.error(`Joined family group not found: "${selector}". Run "agy-family ls" to see joined groups.`);
+      process.exit(1);
+    }
+    if (res.remaining.length === 0) {
+      console.log('✓ Disconnected from family group and removed local invite token.');
+    } else {
+      const removed = res.removed[0];
+      console.log(`✓ Disconnected from "${removed?.boardTitle || removed?.url || selector}" (${res.remaining.length} group(s) remaining on this device).`);
+    }
     return;
   }
 
   if (cmd === 'uninstall') {
     const purgeHosts = args.includes('--purge-hosts');
+    cancelAllPendingSyncs();
     uninstallAntigravityIntegration();
     uninstallStatusLineTap();
     removeMasterConfig();
     const cfgDir = configBaseDir();
+    rmSync(join(cfgDir, 'memberships'), { recursive: true, force: true });
     for (const f of [
       'client.json',
       'synced-hashes.json',
@@ -1410,6 +1661,7 @@ async function main() {
       'last-payload.json',
       'last-reminder.json',
       'lock-state.json',
+      'last-version-reminder.json',
       'version-reminder.json',
       'family-quota-auth.json',
       'scan-cache.json',
@@ -1417,11 +1669,14 @@ async function main() {
       'auto-sync.json',
       'pending-sync.db',
       'upload-lock.db',
+      'client-config.lock.db',
       'sync-schedule.json',
       'cloud-quota-backoff.json',
       'quota-probe.json',
+      'last-quota-probe.json',
       'last-master-push.json',
       'last-member-quota-push.json',
+      'last-idle-coverage-push.json',
       'pricing-cache.json',
     ]) {
       rmSync(join(cfgDir, f), { force: true });
@@ -1600,11 +1855,10 @@ async function main() {
 
     let createdManager = null;
     if (joinSelf) {
-      const existingClient = getOrCreateClientConfig();
-      const normExistingUrl = String(existingClient?.url || '').replace(/\/+$/, '');
-      if (existingClient?.token && normExistingUrl === res.url) {
-        console.log(`\n✓ This device is already joined to ${res.url} as "${existingClient.memberName || 'member'}".`);
-        await runSyncOnce({ cfg: existingClient, dryRun: false, fullSync: false });
+      const existingJoined = readClientMemberships().memberships.find((m) => sameBoardUrl(m.url, res.url)) || null;
+      if (existingJoined?.token) {
+        console.log(`\n✓ This device is already joined to ${res.url} as "${existingJoined.memberName || 'member'}".`);
+        await runSyncOnce({ cfg: existingJoined, dryRun: false, fullSync: false });
       } else {
         const overview = await adminApiRequest({
           url: res.url,
@@ -1631,7 +1885,8 @@ async function main() {
           });
           createdManager = created.member || null;
           console.log(`\n✓ Created Family Manager "${created.member?.name || selfName}" — joining this device now...`);
-          await performJoin({ rawInvite: created.inviteUri, noHook });
+          const joinedMgr = await performJoin({ rawInvite: created.inviteUri, noHook });
+          if (!joinedMgr) bindMasterAfter = false;
         }
       }
 
@@ -1673,7 +1928,7 @@ async function main() {
   }
 
   if (cmd === 'invite') {
-    const valueFlags = new Set(['--email', '--quota', '--role', '--color', '--url', '--admin-key', '--group', '--host']);
+    const valueFlags = new Set(['--email', '--quota', '--role', '--color', '--since', '--url', '--admin-key', '--group', '--host']);
     const pos = [];
     for (let i = 1; i < args.length; i++) {
       const a = args[i];
@@ -1686,7 +1941,7 @@ async function main() {
     }
     const memberName = pos.join(' ').trim();
     if (!memberName) {
-      console.error('Usage: agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--role member|manager]');
+      console.error('Usage: agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <ISO|YYYY-MM-DD|none>] [--role member|manager]');
       process.exit(1);
     }
     const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');
@@ -1707,9 +1962,16 @@ async function main() {
     }
     const email = readFlag(args, '--email');
     const quotaRaw = readFlag(args, '--quota');
+    const sinceRaw = readFlag(args, '--since');
     const role = readFlag(args, '--role') || 'member';
     const color = readFlag(args, '--color');
     const asJson = args.includes('--json');
+
+    let usageSinceArg = undefined;
+    if (sinceRaw) {
+      const lowSince = sinceRaw.trim().toLowerCase();
+      usageSinceArg = lowSince === 'none' || lowSince === 'all' || lowSince === 'null' ? null : sinceRaw.trim();
+    }
 
     const res = await createMemberInvite({
       url,
@@ -1719,6 +1981,7 @@ async function main() {
       email,
       quotaPct: quotaRaw !== null && quotaRaw !== undefined && quotaRaw !== '' ? Number(quotaRaw) : null,
       color,
+      ...(usageSinceArg !== undefined ? { usageSince: usageSinceArg } : {}),
     });
     if (asJson) {
       console.log(JSON.stringify(res, null, 2));
@@ -1727,6 +1990,7 @@ async function main() {
     const m = res.member || {};
     console.log(`✓ Created ${m.role === 'manager' ? 'Family Manager' : 'member'} "${m.name || memberName}" on ${url}`);
     if (m.emailHint) console.log(`  Bound Google Email : ${m.emailHint} (SHA-256 account binding)`);
+    if (m.usageSince) console.log(`  Usage Cutoff       : counting from ${new Date(m.usageSince).toLocaleString()} (older local history ignored)`);
     if (m.quotaPct != null) {
       console.log(
         m.quotaPct === 0

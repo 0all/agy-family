@@ -116,7 +116,7 @@ test('both join commands preserve private offsets across token rotations and res
   const origin = `http://127.0.0.1:${server.port}`;
   const admin = (path, body) => adminApiRequest({ url: origin, adminKey: 'test', path: `/api/admin/members${path}`, method: 'POST', body });
   const email = 'family@example.test';
-  const first = await admin('', { name: 'Alice', email });
+  const first = await admin('', { name: 'Alice', email, usageSince: null });
   const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
   mkdirSync(dir, { recursive: true });
   const active = (addr) => writeFileSync(join(home, '.gemini', 'jetski-standalone-oauth-token'), JSON.stringify({ id_token_email: addr }));
@@ -155,7 +155,7 @@ test('both join commands preserve private offsets across token rotations and res
   assert.equal(cfg.token, third.token);
   assert.equal(cfg.expectedEmailHash, hashEmailSha256(email));
   assert.equal(cfg.memberId, first.member.id);
-  const different = await admin('', { name: 'Alice', email });
+  const different = await admin('', { name: 'Alice', email, usageSince: null });
   await joinViaHook(different.inviteUri);
   assert.equal(await total(different.member.id), 300);
   assert.equal(await total(first.member.id), 100);
@@ -233,7 +233,7 @@ test('a 1004-bucket first sync reaches the SQLite board and remains idempotent',
   const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
   t.after(() => server.close());
   const url = `http://127.0.0.1:${server.port}`;
-  const { token } = await adminApiRequest({ url, adminKey: 'fixture', path: '/api/admin/members', method: 'POST', body: { name: 'Manager', role: 'manager' } });
+  const { token } = await adminApiRequest({ url, adminKey: 'fixture', path: '/api/admin/members', method: 'POST', body: { name: 'Manager', role: 'manager', usageSince: null } });
   const now = Date.now();
   const endHour = Math.floor(now / HOUR_MS) * HOUR_MS;
   const buckets = Array.from({ length: 1004 }, (_, i) => ({
@@ -265,14 +265,17 @@ test('a different board or changed family account starts a fresh attribution led
   const ledger = join(dir, 'account-ledger.json');
   const family = hashEmailSha256('family@example.test');
   let expectedEmailHash = family;
-  const joinAt = (board) => joinFamilyBoard(encodeInviteUri({ url: board, token: 'fixture' }), { home,
+  const joinAt = (board, opts = {}) => joinFamilyBoard(encodeInviteUri({ url: board, token: 'fixture' }), { home, ...opts,
     fetchFn: async () => Response.json({ authenticated: true, memberId: 'm1', memberName: 'Member', expectedEmailHash }) });
   const first = 'https://board.test/team', second = 'https://board.test/Team';
   await joinAt(first);
   writeFileSync(ledger, JSON.stringify({ expectedEmailHash: family, initialized: true }));
   await joinAt(`${first}/`);
   assert.equal(existsSync(ledger), true);
-  await joinAt(second);
+  // Joining a different board with the same bound email refuses silent overwrite without forceReplace.
+  await assert.rejects(joinAt(second), { code: 'MEMBERSHIP_CONFLICT' });
+  assert.equal(existsSync(ledger), true);
+  await joinAt(second, { forceReplace: true });
   assert.equal(existsSync(ledger), false);
   writeFileSync(ledger, JSON.stringify({ expectedEmailHash: family, initialized: true }));
   expectedEmailHash = hashEmailSha256('changed@example.test');
@@ -464,7 +467,7 @@ test('manual CLI preserves an unacknowledged SQLite bucket beyond the next scan 
   t.after(() => server.close());
   const url = 'http://127.0.0.1:' + server.port;
   const admin = { url, adminKey: 'fixture' };
-  const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
+  const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture', usageSince: null } });
   await joinFamilyBoard(member.inviteUri, { home });
   const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
   mkdirSync(dir, { recursive: true });
@@ -541,7 +544,7 @@ for (const variant of ['after recovery', 'before recovery', 'renamed restore', '
     t.after(() => server.close());
     const url = 'http://127.0.0.1:' + server.port;
     const admin = { url, adminKey: 'fixture' };
-    const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture' } });
+    const member = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Fixture', usageSince: null } });
     await joinFamilyBoard(member.inviteUri, { home });
     const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
     mkdirSync(dir, { recursive: true });
@@ -620,7 +623,7 @@ for (const variant of ['after recovery', 'before recovery', 'renamed restore', '
     await check(715, 4, ['--full']);
 
     // A separate member on this same machine has no claim to the replay adjustment.
-    const other = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Other' } });
+    const other = await adminApiRequest({ ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Other', usageSince: null } });
     await joinFamilyBoard(other.inviteUri, { home });
     assert.equal(existsSync(basisPath), false);
     session('new-member.db', [[now, 5]]);
@@ -652,4 +655,293 @@ test('unchanged retry removes scoped step evidence after a complete ACK', async 
   assert.deepEqual(records[0].rows[key], [2, 10, 0, 0, 0]);
   await pushClientSync({ ...options, fetchFn: async () => Response.json({ ok: true, acceptedBuckets: 1 }) });
   assert.equal(existsSync(basisPath), false);
+});
+
+test('new member first CLI join narrows scan by usage_since so pre-join local conversations never upload (#16)', async (t) => {
+  const home = profile(t);
+  const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.port}`;
+
+  // Seed local CLI conversation DB with both 10-day-old history and a current-hour turn.
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const now = Date.now();
+  const curHourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const recentTs = Math.max(curHourStart + 1000, now - 5000);
+  const oldTs = now - 10 * 24 * HOUR_MS;
+  const db = new DatabaseSync(join(convDir, 'history.db'));
+  t.after(() => db.close());
+  db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+  db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata({ tsMs: oldTs, input: 1000 }));
+  db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata({ tsMs: recentTs, input: 250 }));
+
+  const email = 'newbie@example.test';
+  writeFileSync(join(home, '.gemini', 'jetski-standalone-oauth-token'), JSON.stringify({ id_token_email: email }));
+  const created = await adminApiRequest({
+    url: origin,
+    adminKey: 'fixture',
+    path: '/api/admin/members',
+    method: 'POST',
+    body: { name: 'Newbie', email },
+  });
+  assert.ok(Number(created.member.usageSince) > 0);
+
+  await runCli(home, origin, ['join', created.inviteUri, '--no-hook']);
+
+  const sentPayload = JSON.parse(readFileSync(join(clientConfigDir(home), 'last-payload.json'), 'utf8'));
+  assert.equal(sentPayload.buckets.length, 1, 'client must narrow scan to usage_since and skip 10-day-old buckets');
+  assert.equal(sentPayload.buckets[0].inputTokens, 250);
+  const stored = await server.db.get('SELECT SUM(input_tokens) AS n, COUNT(*) AS c FROM usage_buckets WHERE member_id = ?', [created.member.id]);
+  assert.equal(stored.c, 1);
+  assert.equal(stored.n, 250);
+});
+
+test('multi-group client (#17): distinct bound emails coexist with isolated ledgers, split same-hour usage accurately without cross-board leaks, enforce conflict guard, and support ls/sync/leave', async (t) => {
+  const home = profile(t);
+  const serverA = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'admA', envDefaults: { boardTitle: 'Family Alpha' } });
+  const serverB = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'admB', envDefaults: { boardTitle: 'Family Beta' } });
+  const serverC = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'admC', envDefaults: { boardTitle: 'Family Unbound' } });
+  t.after(() => Promise.all([serverA.close(), serverB.close(), serverC.close()]));
+
+  const urlA = `http://127.0.0.1:${serverA.port}`;
+  const urlB = `http://127.0.0.1:${serverB.port}`;
+  const urlC = `http://127.0.0.1:${serverC.port}`;
+
+  const emailA = 'alice.alpha@example.test';
+  const emailB = 'alice.beta@example.test';
+
+  const memA = await adminApiRequest({ url: urlA, adminKey: 'admA', path: '/api/admin/members', method: 'POST', body: { name: 'AliceA', email: emailA, usageSince: null } });
+  const memB = await adminApiRequest({ url: urlB, adminKey: 'admB', path: '/api/admin/members', method: 'POST', body: { name: 'AliceB', email: emailB, usageSince: null } });
+  const memBDupEmail = await adminApiRequest({ url: urlB, adminKey: 'admB', path: '/api/admin/members', method: 'POST', body: { name: 'AliceDup', email: emailA, usageSince: null } });
+  const memCUnbound = await adminApiRequest({ url: urlC, adminKey: 'admC', path: '/api/admin/members', method: 'POST', body: { name: 'AliceUnbound', usageSince: null } });
+
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const now = Date.now();
+  const curHourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const tsMs = Math.max(curHourStart + 1000, now - 5000);
+  const db = new DatabaseSync(join(convDir, 'multi.db'));
+  t.after(() => db.close());
+  db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+  const addStep = (input) => db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata({ tsMs, input }));
+  const setActive = (addr) => writeFileSync(join(home, '.gemini', 'jetski-standalone-oauth-token'), JSON.stringify({ id_token_email: addr }));
+  const sumBoard = async (srv, memberId) => Number((await srv.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [memberId]))?.n || 0);
+
+  // 1. Active = emailA, consume 100 tokens, join Board Alpha
+  setActive(emailA);
+  addStep(100);
+  await runCli(home, urlA, ['join', memA.inviteUri, '--no-hook']);
+  assert.equal(await sumBoard(serverA, memA.member.id), 100);
+
+  // 2. Conflict guard: joining an unbound board or a different board with the SAME email refuses silent overwrite!
+  await assert.rejects(runCli(home, urlC, ['join', memCUnbound.inviteUri, '--no-hook']), /--force/);
+  await assert.rejects(runCli(home, urlB, ['join', memBDupEmail.inviteUri, '--no-hook']), /--force/);
+  const cfgAfterRejected = JSON.parse(readFileSync(join(clientConfigDir(home), 'client.json'), 'utf8'));
+  assert.equal(cfgAfterRejected.memberships.length, 1, 'rejected joins must never overwrite existing membership');
+
+  // 3. Join Board Beta (distinct bound emailB) while still signed into emailA -> appends cleanly without clobbering Alpha!
+  await runCli(home, urlB, ['join', memB.inviteUri, '--no-hook']);
+  const cfgBoth = JSON.parse(readFileSync(join(clientConfigDir(home), 'client.json'), 'utf8'));
+  assert.equal(cfgBoth.memberships.length, 2);
+  assert.equal(cfgBoth.memberships[0].stateDir, '');
+  assert.match(cfgBoth.memberships[1].stateDir, /^memberships\//);
+  assert.equal(await sumBoard(serverA, memA.member.id), 100);
+  assert.equal(await sumBoard(serverB, memB.member.id), 0, 'emailA usage must not leak into Board Beta');
+  // Board Beta must NEVER receive emailA's raw email hash (opaque mismatch sentinel only).
+  const betaMemberRow = await serverB.db.get('SELECT last_email_hash, last_account_status FROM members WHERE id = ?', [memB.member.id]);
+  assert.equal(betaMemberRow.last_account_status, 'mismatch');
+  assert.notEqual(betaMemberRow.last_email_hash, hashEmailSha256(emailA));
+
+  const allowed = `${urlA},${urlB},${urlC}`;
+  // 4. Switch to emailB in the SAME hour, add 200 tokens (local total = 300), sync all groups
+  setActive(emailB);
+  addStep(200);
+  await runCli(home, allowed, ['sync', '--no-probe']);
+  assert.equal(await sumBoard(serverA, memA.member.id), 100, 'Board Alpha excludes emailB turns');
+  assert.equal(await sumBoard(serverB, memB.member.id), 200, 'Board Beta attributes only emailB delta (200)');
+
+  // 5. Switch back to emailA in the SAME hour, add 50 tokens (local total = 350), sync all groups
+  setActive(emailA);
+  addStep(50);
+  await runCli(home, allowed, ['sync', '--no-probe']);
+  assert.equal(await sumBoard(serverA, memA.member.id), 150, 'Board Alpha attributes 100 + 50 = 150');
+  assert.equal(await sumBoard(serverB, memB.member.id), 200, 'Board Beta keeps 200 (150 + 200 === 350 local total)');
+
+  // 6. `agy-family ls --offline --json` lists both joined groups with live match state
+  const lsOut = await runCli(home, urlA, ['ls', '--offline', '--json']);
+  const lsJson = JSON.parse(lsOut.stdout);
+  assert.equal(lsJson.joinedGroups.length, 2);
+  assert.equal(lsJson.joinedGroups[0].accountMatch, 'matched');
+  assert.equal(lsJson.joinedGroups[1].accountMatch, 'mismatch');
+
+  // 7. `agy-family leave` without selector refuses ambiguous removal; `leave 2` removes only Board Beta
+  // Also verify family-quota-auth.json surgically removes ONLY Beta's OAuth entry while preserving Alpha's!
+  writeFileSync(
+    join(clientConfigDir(home), 'family-quota-auth.json'),
+    JSON.stringify({
+      accounts: {
+        [hashEmailSha256(emailA)]: { accessToken: 'tokA', refreshToken: 'refA' },
+        [hashEmailSha256(emailB)]: { accessToken: 'tokB', refreshToken: 'refB' },
+      },
+    }),
+  );
+  await assert.rejects(runCli(home, urlA, ['leave']), /--all/);
+  const betaDir = join(clientConfigDir(home), cfgBoth.memberships[1].stateDir);
+  assert.equal(existsSync(betaDir), true);
+  await runCli(home, urlA, ['leave', '2']);
+  assert.equal(existsSync(betaDir), false, 'leaving group 2 removes its isolated state directory');
+  const quotaAuthAfter = JSON.parse(readFileSync(join(clientConfigDir(home), 'family-quota-auth.json'), 'utf8'));
+  assert.ok(quotaAuthAfter.accounts[hashEmailSha256(emailA)], 'remaining group A quota auth must survive leaving group B');
+  assert.equal(quotaAuthAfter.accounts[hashEmailSha256(emailB)], undefined, 'departed group B quota auth must be pruned');
+  const cfgRemaining = JSON.parse(readFileSync(join(clientConfigDir(home), 'client.json'), 'utf8'));
+  assert.equal(cfgRemaining.memberships.length, 1);
+  assert.equal(cfgRemaining.memberships[0].url, urlA);
+
+  // 8. `savedBoardCredentials` prefers explicitly selected `client` over `clients` array on same-board multi-seat
+  const seat1 = { url: urlA, token: 'tok-seat-1', viewKey: 'vk-1' };
+  const seat2 = { url: urlA, token: 'tok-seat-2', viewKey: 'vk-2' };
+  const pickedSeat2 = savedBoardCredentials(urlA, { client: seat2, clients: [seat1, seat2], home });
+  assert.equal(pickedSeat2.token, 'tok-seat-2');
+  assert.equal(pickedSeat2.viewKey, 'vk-2');
+});
+
+test('multi-group Stop + real drain-pending drains BOTH primary and secondary boards even when activeId points to secondary (P0 regression)', async (t) => {
+  const { handleStop, installAntigravityIntegration } = await import('../packages/cli/src/hook.mjs');
+  const { rememberServerSyncInterval } = await import('../packages/core/src/index.mjs');
+  const home = profile(t);
+  const serverA = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'admA', envDefaults: { boardTitle: 'Drain Alpha' } });
+  const serverB = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'admB', envDefaults: { boardTitle: 'Drain Beta' } });
+  t.after(() => Promise.all([serverA.close(), serverB.close()]));
+
+  const urlA = `http://127.0.0.1:${serverA.port}`;
+  const urlB = `http://127.0.0.1:${serverB.port}`;
+  const allowed = `${urlA},${urlB}`;
+  const emailA = 'drain.alpha@example.test';
+  const emailB = 'drain.beta@example.test';
+
+  const memA = await adminApiRequest({ url: urlA, adminKey: 'admA', path: '/api/admin/members', method: 'POST', body: { name: 'Alpha', email: emailA, usageSince: null } });
+  const memB = await adminApiRequest({ url: urlB, adminKey: 'admB', path: '/api/admin/members', method: 'POST', body: { name: 'Beta', email: emailB, usageSince: null } });
+
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const now = Date.now();
+  const curHourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const tsMs = Math.max(curHourStart + 1000, now - 5000);
+  const db = new DatabaseSync(join(convDir, 'drain.db'));
+  t.after(() => db.close());
+  db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+  const addStep = (input) => db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata({ tsMs, input }));
+  const setActive = (addr) => writeFileSync(join(home, '.gemini', 'jetski-standalone-oauth-token'), JSON.stringify({ id_token_email: addr }));
+  const sumBoard = async (srv, memberId) => Number((await srv.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [memberId]))?.n || 0);
+
+  // Join A (primary) then B (secondary -> sets activeId = B!)
+  setActive(emailA);
+  addStep(100);
+  await runCli(home, allowed, ['join', memA.inviteUri, '--no-hook']);
+  await runCli(home, allowed, ['join', memB.inviteUri, '--no-hook']);
+
+  const clientCfg = JSON.parse(readFileSync(join(clientConfigDir(home), 'client.json'), 'utf8'));
+  assert.equal(clientCfg.memberships.length, 2);
+  assert.notEqual(clientCfg.activeId, 'primary', 'activeId points to secondary group B after joining B');
+
+  // Install hook & make sync intervals elapsed so drain-pending runs immediately without waiting
+  installAntigravityIntegration({ home, executable: process.execPath, cliPath: cli });
+  const pastTs = Date.now() - 300_000;
+  rememberServerSyncInterval({ home, stateDir: clientConfigDir(home), intervalSeconds: 15, now: pastTs });
+  rememberServerSyncInterval({ home, stateDir: join(clientConfigDir(home), clientCfg.memberships[1].stateDir), intervalSeconds: 15, now: pastTs });
+  writeFileSync(join(clientConfigDir(home), 'sync-schedule.json'), JSON.stringify({ intervalSeconds: 15, intervalSource: 'server', lastCompletedAt: pastTs }));
+  writeFileSync(join(clientConfigDir(home), clientCfg.memberships[1].stateDir, 'sync-schedule.json'), JSON.stringify({ intervalSeconds: 15, intervalSource: 'server', lastCompletedAt: pastTs }));
+
+  // Switch to emailB, spend 200 tokens, trigger handleStop -> run REAL `drain-pending` for BOTH spawned workers
+  setActive(emailB);
+  addStep(200);
+  const spawnedArgs = [];
+  handleStop({
+    home,
+    executable: process.execPath,
+    cliPath: cli,
+    spawnFn: (_exe, args) => {
+      spawnedArgs.push(args);
+      return { pid: 999999, unref() {}, on() {} };
+    },
+  });
+  assert.equal(spawnedArgs.length, 2);
+  for (const args of spawnedArgs) {
+    await runCli(home, allowed, args.slice(1));
+  }
+  assert.equal(await sumBoard(serverA, memA.member.id), 100, 'primary group A drained and recorded emailB delta as excluded');
+  assert.equal(await sumBoard(serverB, memB.member.id), 200, 'secondary group B drained and uploaded emailB delta');
+
+  // Switch back to emailA, spend 40 tokens, trigger Stop + drain BOTH -> verify zero cross-board bleed (A=140, B=200)!
+  setActive(emailA);
+  addStep(40);
+  writeFileSync(join(clientConfigDir(home), 'sync-schedule.json'), JSON.stringify({ intervalSeconds: 15, intervalSource: 'server', lastCompletedAt: pastTs }));
+  writeFileSync(join(clientConfigDir(home), clientCfg.memberships[1].stateDir, 'sync-schedule.json'), JSON.stringify({ intervalSeconds: 15, intervalSource: 'server', lastCompletedAt: pastTs }));
+  const spawned2 = [];
+  handleStop({
+    home,
+    executable: process.execPath,
+    cliPath: cli,
+    spawnFn: (_exe, args) => {
+      spawned2.push(args);
+      return { pid: 999999, unref() {}, on() {} };
+    },
+  });
+  // Also test legacy 3-arg drain-pending (omitting args[2]) still drains primary when activeId === B!
+  await runCli(home, allowed, ['drain-pending', spawned2[0][2]]);
+  await runCli(home, allowed, spawned2[1].slice(1));
+  assert.equal(await sumBoard(serverA, memA.member.id), 140, 'primary group A got 100 + 40 = 140 with zero bleed from B');
+  assert.equal(await sumBoard(serverB, memB.member.id), 200, 'secondary group B stayed at 200');
+});
+
+test('clearing usage_since to null backfills historical buckets on normal delta sync even after an intervening mismatch sync (P1 #5 regression)', async (t) => {
+  const home = profile(t);
+  const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.port}`;
+
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const now = Date.now();
+  const curHourStart = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const recentTs = Math.max(curHourStart + 1000, now - 5000);
+  const oldTs = now - 3 * 24 * HOUR_MS;
+  const db = new DatabaseSync(join(convDir, 'backfill.db'));
+  t.after(() => db.close());
+  db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+  db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata({ tsMs: oldTs, input: 600 }));
+  db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(makeStepMetadata({ tsMs: recentTs, input: 150 }));
+
+  const familyEmail = 'member.backfill@example.test';
+  const setActive = (addr) => writeFileSync(join(home, '.gemini', 'jetski-standalone-oauth-token'), JSON.stringify({ id_token_email: addr }));
+  setActive(familyEmail);
+
+  const created = await adminApiRequest({
+    url: origin,
+    adminKey: 'fixture',
+    path: '/api/admin/members',
+    method: 'POST',
+    body: { name: 'Backfiller', email: familyEmail },
+  });
+  await runCli(home, origin, ['join', created.inviteUri, '--no-hook']);
+  let sum = Number((await server.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [created.member.id]))?.n || 0);
+  assert.equal(sum, 150, 'initial sync skips 3-day-old bucket due to usage_since');
+
+  // Admin clears usageSince -> null; member first syncs while on a personal account (mismatch)
+  await adminApiRequest({
+    url: origin,
+    adminKey: 'fixture',
+    path: `/api/admin/members/${created.member.id}`,
+    method: 'PATCH',
+    body: { usageSince: null },
+  });
+  setActive('personal@example.test');
+  await runCli(home, origin, ['sync', '--no-probe']);
+
+  // Member switches back to family account and runs normal delta sync (NO --full!) -> 600 must backfill!
+  setActive(familyEmail);
+  await runCli(home, origin, ['sync', '--no-probe']);
+  sum = Number((await server.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [created.member.id]))?.n || 0);
+  assert.equal(sum, 750, 'clearing usage_since backfills 600 + 150 = 750 without --full or mismatch zero-out');
 });

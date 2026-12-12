@@ -114,6 +114,13 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         memberId: member.id,
         name: member.name,
         role: member.role === 'manager' ? 'manager' : 'member',
+        usageSince:
+          member.usage_since !== null &&
+          member.usage_since !== undefined &&
+          Number.isFinite(Number(member.usage_since)) &&
+          Number(member.usage_since) > 0
+            ? Math.floor(Number(member.usage_since))
+            : null,
         expectedEmailHash: member.expected_email_hash ? String(member.expected_email_hash).trim().toLowerCase() : null,
         accountStatus: member.expected_email_hash ? member.last_account_status || 'unknown' : 'unbound',
         quotaMode: todayBoard.summary.quotaMode,
@@ -304,6 +311,15 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
 
     const maxAllowedTs = now + 24 * 60 * 60 * 1000;
     const minAllowedTs = now - MAX_BUCKET_AGE_MS;
+    const memberUsageSince =
+      member.usage_since !== null &&
+      member.usage_since !== undefined &&
+      Number.isFinite(Number(member.usage_since)) &&
+      Number(member.usage_since) > 0
+        ? Math.floor(Number(member.usage_since))
+        : null;
+    const memberFloorHour = memberUsageSince !== null ? Math.floor(memberUsageSince / 3_600_000) * 3_600_000 : null;
+    const skippedBeforeUsageSinceIndexes = [];
     const normalizedBuckets = [];
     const unknownModelsSeen = new Set();
     const rateCheckOpts = {
@@ -319,6 +335,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       const hourMs = Math.floor(Number(b.hourMs));
       if (!Number.isFinite(hourMs) || hourMs < minAllowedTs || hourMs > maxAllowedTs) continue;
       const normalizedHour = Math.floor(hourMs / 3_600_000) * 3_600_000;
+      if (memberFloorHour !== null && normalizedHour < memberFloorHour) {
+        skippedBeforeUsageSinceIndexes.push(index);
+        continue;
+      }
       const source = normalizeUsageSource(b.source);
       if (expectedEmailHash && (accountStatus !== 'verified' || reportedAccountStatus === 'unbound') && isHostedUsageSource(source)) continue;
       let model = normalizeModelName(b.model).replace(/[\x00-\x1f\x7f]/g, '').trim() || 'Unknown';
@@ -776,9 +796,10 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const blockingRollbackCount =
       rollbackFindings.length > 0 && isMaterialRollback && !allRollbacksPastHour ? rollbackFindings.length : 0;
 
+    const accepted = normalizedBuckets.length + skippedBeforeUsageSinceIndexes.length;
     const usageThroughAt = unverifiedHostedTotals
       ? null
-      : acceptedCoverage(body, { accountStatus, count: normalizedBuckets.length, blocked: blockingRollbackCount, now });
+      : acceptedCoverage(body, { accountStatus, count: accepted, blocked: blockingRollbackCount, now });
     if (usageThroughAt !== null) {
       writeStmts.push({
         sql: `INSERT INTO device_sync_coverage (member_id, device_id, through_at) VALUES (?, ?, ?)
@@ -911,7 +932,6 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
 
     const prevMasterQuota = masterQuotaUpdated ? await loadMasterSubscriptionQuota(db, now) : null;
     await runBatchedWrites(db, writeStmts);
-    const accepted = normalizedBuckets.length;
 
     if (!masterQuotaUpdated && accountStatus !== 'mismatch' && increasedPools.size > 0) {
       await invalidateOverlappingSoloSamples(db, {
@@ -1143,11 +1163,16 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         compareSemverStr(version, '0.6.43') >= 0 &&
         compareSemverStr(version, '0.7.3') < 0,
     );
+    const acceptedIndexes =
+      skippedBeforeUsageSinceIndexes.length > 0
+        ? [...normalizedBuckets.map((b) => b.index), ...skippedBeforeUsageSinceIndexes].sort((a, b) => a - b)
+        : normalizedBuckets.map((b) => b.index);
     const reportedIntegrityBlocked = isLegacyRollbackLoopClient ? 0 : integrityBlockedCount;
     return jsonRes({
       ok: true,
       acceptedBuckets: accepted,
-      ...(accepted > 0 && accepted < buckets.length ? { acceptedBucketIndexes: normalizedBuckets.map((b) => b.index) } : {}),
+      ...(accepted > 0 && accepted < buckets.length ? { acceptedBucketIndexes: acceptedIndexes } : {}),
+      ...(skippedBeforeUsageSinceIndexes.length > 0 ? { truncatedBeforeUsageSince: skippedBeforeUsageSinceIndexes.length } : {}),
       pausedByAccountMismatch: accountStatus === 'mismatch',
       masterQuotaUpdated,
       masterSubscriptionQuota: todayBoard.masterSubscriptionQuota,
@@ -1165,6 +1190,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
         id: member.id,
         name: member.name,
         role: member.role === 'manager' ? 'manager' : 'member',
+        usageSince: memberUsageSince,
         expectedEmailHash,
         accountBound: Boolean(expectedEmailHash),
         accountStatus,

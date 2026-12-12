@@ -74,9 +74,9 @@ export function isVersionBlockedError(err) {
   return Boolean(err && (err.status === 426 || err.code === 'CLIENT_VERSION_TOO_OLD'));
 }
 
-export function recordVersionBlockResult({ home = homedir(), err, now = Date.now() } = {}) {
+export function recordVersionBlockResult({ home = homedir(), stateDir = '', err, now = Date.now() } = {}) {
   if (!isVersionBlockedError(err)) return false;
-  const lastResPath = join(clientConfigDir(home), 'last-result.json');
+  const lastResPath = join(stateDir || clientConfigDir(home), 'last-result.json');
   const prev = readJsonSafe(lastResPath) || {};
   const minVer = normalizeSemver(err.minClientVersion);
   const srvVer = normalizeSemver(err.serverVersion || prev.serverVersion || '');
@@ -98,6 +98,7 @@ export function checkPreInvocationVersionReminder({
   localVersion,
   lastRes = null,
   home = homedir(),
+  stateDir = '',
   now = Date.now(),
 } = {}) {
   if (!lastRes || typeof lastRes !== 'object') return null;
@@ -109,7 +110,7 @@ export function checkPreInvocationVersionReminder({
   });
   if (info.level === 'ok') return null;
 
-  const reminderPath = join(clientConfigDir(home), 'last-version-reminder.json');
+  const reminderPath = join(stateDir || clientConfigDir(home), 'last-version-reminder.json');
   const prev = readJsonSafe(reminderPath);
   const cooldownMs = info.level === 'blocked' ? BLOCKED_REMINDER_COOLDOWN_MS : OUTDATED_REMINDER_COOLDOWN_MS;
   const sameLevel = prev && prev.level === info.level;

@@ -63,7 +63,7 @@ test('end-to-end family board lifecycle: admin CRUD, idempotent multi-device syn
     await req('/api/admin/members', {
       method: 'POST',
       headers: adminHeaders,
-      body: { name: 'Alice', color: '#38bdf8', dailyCapUsd: 5 },
+      body: { name: 'Alice', color: '#38bdf8', dailyCapUsd: 5, usageSince: null },
     })
   ).json();
   assert.ok(aliceCreate.token.startsWith('agf_'));
@@ -73,7 +73,7 @@ test('end-to-end family board lifecycle: admin CRUD, idempotent multi-device syn
     await req('/api/admin/members', {
       method: 'POST',
       headers: adminHeaders,
-      body: { name: 'Bob', color: '#a78bfa' },
+      body: { name: 'Bob', color: '#a78bfa', usageSince: null },
     })
   ).json();
 
@@ -323,9 +323,9 @@ test('anti-tamper guardrails: high-water lock blocks rollbacks, odometer detects
     },
   });
 
-  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice' } })).json();
-  const ghost = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'GhostBob' } })).json();
-  const offlineGuy = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'OfflineEve' } })).json();
+  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', usageSince: null } })).json();
+  const ghost = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'GhostBob', usageSince: null } })).json();
+  const offlineGuy = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'OfflineEve', usageSince: null } })).json();
 
   const hourMs = Date.UTC(2026, 10, 29, 9, 0, 0);
 
@@ -584,8 +584,8 @@ test('Enhanced board insights: dailyTrend, cache efficiency, cycle pacing, credi
     body: { monthlyPlanCost: 240, monthlyPlanCurrency: 'USD', cycleResetDay: 1 },
   });
 
-  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', role: 'manager' } })).json();
-  const bob = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bob' } })).json();
+  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', role: 'manager', usageSince: null } })).json();
+  const bob = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bob', usageSince: null } })).json();
 
   await req('/api/sync', {
     method: 'POST',
@@ -687,7 +687,7 @@ test('Percentage-first quota allocation: auto-equal split, mixed pinned + auto s
 
   // 1. Single member using $750 in relative mode -> 100% of 1-member group MUST be 'ok' (no false-alarm over-cap!)
   const solo = await (
-    await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'SoloManager', role: 'manager' } })
+    await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'SoloManager', role: 'manager', usageSince: null } })
   ).json();
   await req('/api/sync', {
     method: 'POST',
@@ -721,9 +721,9 @@ test('Percentage-first quota allocation: auto-equal split, mixed pinned + auto s
     headers: adminHeaders,
     body: { quotaPct: 40 },
   });
-  const m2 = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Mem2' } })).json();
-  const m3 = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Mem3' } })).json();
-  const m4 = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Mem4' } })).json();
+  const m2 = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Mem2', usageSince: null } })).json();
+  const m3 = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Mem3', usageSince: null } })).json();
+  const m4 = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Mem4', usageSince: null } })).json();
   assert.equal(m2.member.quotaPct, null);
 
   // Sync $20 each for Mem2, Mem3, Mem4 -> Total = $60 + $20 + $20 + $20 = $120
@@ -822,7 +822,7 @@ test('Google Family email SHA-256 binding: skips non-family sync buckets, masks 
     await req('/api/admin/members', {
       method: 'POST',
       headers: adminHeaders,
-      body: { name: 'Alice', role: 'member', email: 'Alice.Member@gmail.com' },
+      body: { name: 'Alice', role: 'member', email: 'Alice.Member@gmail.com', usageSince: null },
     })
   ).json();
   assert.equal(created.member.accountBound, true);
@@ -966,7 +966,7 @@ test('3-Tier Dynamic Pricing Engine: live models.dev sync + Tier 1 customPricing
     await req('/api/admin/members', {
       method: 'POST',
       headers: adminHeaders,
-      body: { name: 'Pricer', role: 'manager' },
+      body: { name: 'Pricer', role: 'manager', usageSince: null },
     })
   ).json();
 
@@ -1059,7 +1059,7 @@ test('Custom date range & yesterday window: filters both lower and upper bounds 
     await req('/api/admin/members', {
       method: 'POST',
       headers: adminHeaders,
-      body: { name: 'Ranger', role: 'manager' },
+      body: { name: 'Ranger', role: 'manager', usageSince: null },
     })
   ).json();
 
@@ -2621,7 +2621,7 @@ test('anti-tamper noise suppression: minor bucket/odometer drift preserves MAX s
     body: { webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-noise', webhookFormat: 'feishu' },
   });
   const member = await (
-    await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'NormalUser' } })
+    await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'NormalUser', usageSince: null } })
   ).json();
 
   const h1 = Date.UTC(2026, 11, 2, 10, 0, 0);
@@ -4877,8 +4877,8 @@ test('minimum client version gate: latest auto-follow mode, version selector opt
     );
   const adminHeaders = { 'X-Admin-Key': 'ver_gate_admin_key' };
 
-  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', role: 'manager' } })).json();
-  const bob = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bob' } })).json();
+  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', role: 'manager', usageSince: null } })).json();
+  const bob = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bob', usageSince: null } })).json();
 
   // Seed two live devices on distinct versions before enabling latest gate
   const seedOld = await req('/api/sync', {
@@ -5560,8 +5560,8 @@ test('three-state member presence separates real-time online (15m) from idle and
   assert.equal(evaluateMemberPresence(now - 50 * 3_600_000, { now, settings: { syncIntervalSeconds: 15, offlineAlertHours: 48 } }).presence, 'offline');
 
   await req('/api/admin/settings', { method: 'PATCH', headers: adminHeaders, body: { syncIntervalSeconds: 15, offlineAlertHours: 48 } });
-  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', role: 'manager' } })).json();
-  const bob = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bob' } })).json();
+  const alice = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Alice', role: 'manager', usageSince: null } })).json();
+  const bob = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Bob', usageSince: null } })).json();
   const carol = await (await req('/api/admin/members', { method: 'POST', headers: adminHeaders, body: { name: 'Carol' } })).json();
 
   // Carol synced 50h ago (offline), Bob synced 16h ago (idle), Alice synced 5m ago (online)
@@ -5602,4 +5602,179 @@ test('three-state member presence separates real-time online (15m) from idle and
   assert.ok(html.includes('.live-dot.idle'));
   assert.ok(html.includes("idle: '闲置'"));
   assert.ok(html.includes("idle: 'Idle'"));
+});
+
+test('member usage_since cutoff (#16): defaults to created_at, skips & ACKs pre-join buckets while advancing coverage, preserves NULL legacy members, and supports Admin PATCH + purge', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const joinTs = Date.UTC(2026, 11, 12, 10, 30, 0);
+  const joinFloorHour = Date.UTC(2026, 11, 12, 10, 0, 0);
+  const yesterdayHour = joinFloorHour - 24 * 3_600_000;
+  const old31dHour = joinFloorHour - 30 * 24 * 3_600_000;
+  let now = joinTs;
+
+  const app = createApp({
+    db,
+    adminKey: 'cutoff-admin-key',
+    publicBaseUrl: 'https://cutoff.example.test',
+    nowFn: () => now,
+  });
+  const adminHeaders = { 'X-Admin-Key': 'cutoff-admin-key' };
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://cutoff.example.test${path}`, {
+        method,
+        headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+
+  // 1. Default new member gets usage_since = created_at
+  const newbie = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { name: 'Newbie' },
+    })
+  ).json();
+  assert.equal(newbie.member.usageSince, joinTs);
+  assert.equal(newbie.member.createdAt, joinTs);
+
+  // /api/auth/me, /api/member/status, and /api/admin/overview all expose usageSince / usage_since
+  const me = await (await req('/api/auth/me', { headers: { Authorization: `Bearer ${newbie.token}` } })).json();
+  assert.equal(me.usageSince, joinTs);
+  const st = await (await req('/api/member/status', { headers: { Authorization: `Bearer ${newbie.token}` } })).json();
+  assert.equal(st.usageSince, joinTs);
+  const ov = await (await req('/api/admin/overview', { headers: adminHeaders })).json();
+  assert.equal(ov.members.find((m) => m.id === newbie.member.id).usage_since, joinTs);
+
+  // 2. Simulate an older client uploading 31d + yesterday + join-hour buckets:
+  // pre-join buckets MUST be ignored from storage yet counted in acceptedBuckets so coverage advances cleanly!
+  const syncRes = await (
+    await req('/api/sync', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${newbie.token}` },
+      body: {
+        deviceId: 'dev_newbie',
+        client: { kind: 'cli', version: '0.7.4' },
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        odometer: { dbFiles: 5, allTimeSteps: 30, allTimeTokens: 6_000_000 },
+        buckets: [
+          { hourMs: old31dHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 2_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 10 },
+          { hourMs: yesterdayHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 5 },
+          { hourMs: joinFloorHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 500_000, outputTokens: 0, cacheReadTokens: 0, steps: 2 },
+        ],
+      },
+    })
+  ).json();
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.acceptedBuckets, 3, 'pre-cutoff buckets are cleanly ACKed so legacy clients do not retry forever');
+  assert.equal(syncRes.truncatedBeforeUsageSince, 2);
+  assert.equal(syncRes.usageThroughAt, now, 'coverage advances cleanly when pre-cutoff buckets are skipped');
+  assert.equal(syncRes.member.usageSince, joinTs);
+
+  const storedNewbie = await db.all('SELECT bucket_hour_ms, input_tokens FROM usage_buckets WHERE member_id = ? ORDER BY bucket_hour_ms', [newbie.member.id]);
+  assert.equal(storedNewbie.length, 1);
+  assert.equal(storedNewbie[0].bucket_hour_ms, joinFloorHour);
+  assert.equal(storedNewbie[0].input_tokens, 500_000);
+
+  const board30d = await (await req('/api/board?period=30d')).json();
+  const newbieRow = board30d.members.find((m) => m.id === newbie.member.id);
+  assert.equal(newbieRow.usedTokens, 500_000);
+
+  // Rotating invite token preserves usage_since
+  await req(`/api/admin/members/${newbie.member.id}/rotate`, { method: 'POST', headers: adminHeaders });
+  const afterRotate = await db.get('SELECT usage_since FROM members WHERE id = ?', [newbie.member.id]);
+  assert.equal(afterRotate.usage_since, joinTs);
+
+  // 3. Legacy member (usage_since = NULL) keeps full history, and Admin PATCH + purgeBeforeUsageSince cleans pre-cutoff rows
+  const legacy = await (
+    await req('/api/admin/members', {
+      method: 'POST',
+      headers: adminHeaders,
+      body: { name: 'Legacy', usageSince: null },
+    })
+  ).json();
+  assert.equal(legacy.member.usageSince, null);
+
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${legacy.token}` },
+    body: {
+      deviceId: 'dev_legacy',
+      buckets: [
+        { hourMs: yesterdayHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 0, cacheReadTokens: 0, steps: 4 },
+        { hourMs: joinFloorHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 200_000, outputTokens: 0, cacheReadTokens: 0, steps: 1 },
+      ],
+    },
+  });
+  let legacyRows = await db.all('SELECT bucket_hour_ms FROM usage_buckets WHERE member_id = ? ORDER BY bucket_hour_ms', [legacy.member.id]);
+  assert.equal(legacyRows.length, 2, 'NULL usage_since accepts historical buckets');
+
+  // Seed quota_solo_baselines + pre-cutoff quota_solo_samples to verify purge resets baselines cleanly
+  await db.run(
+    'INSERT INTO quota_solo_baselines (pool, remaining_pct, reset_at, observed_at, member_totals_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ['gemini-weekly', 90, null, now - 3_600_000, JSON.stringify({ [legacy.member.id]: 10 }), now - 3_600_000],
+  );
+  await db.run(
+    'INSERT INTO quota_solo_samples (id, pool, member_id, member_name, drop_pct, delta_usd, delta_tokens, usd_per_pct, tokens_per_pct, window_start_at, window_end_at, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ['ss_old', 'gemini-weekly', legacy.member.id, 'Legacy', 5, 5, 1_000_000, 1, 200_000, yesterdayHour, yesterdayHour + 3_600_000, yesterdayHour + 3_600_000],
+  );
+
+  const patched = await (
+    await req(`/api/admin/members/${legacy.member.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: { usageSince: joinTs, purgeBeforeUsageSince: true },
+    })
+  ).json();
+  assert.equal(patched.ok, true);
+  assert.equal(patched.usageSince, joinTs);
+  assert.equal(patched.purgedBeforeCutoff, 1);
+
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM quota_solo_baselines')).n, 0, 'purge resets solo baselines to avoid false peer underreport');
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM quota_solo_samples WHERE member_id = ?', [legacy.member.id])).n, 0);
+
+  legacyRows = await db.all('SELECT bucket_hour_ms, input_tokens FROM usage_buckets WHERE member_id = ?', [legacy.member.id]);
+  assert.equal(legacyRows.length, 1);
+  assert.equal(legacyRows[0].bucket_hour_ms, joinFloorHour);
+  assert.equal(legacyRows[0].input_tokens, 200_000);
+
+  // Clearing usageSince via PATCH allows historical backfill again
+  const cleared = await (
+    await req(`/api/admin/members/${legacy.member.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: { usageSince: null },
+    })
+  ).json();
+  assert.equal(cleared.usageSince, null);
+
+  // Timezone-aware YYYY-MM-DD parsing (default board UTC+8 -> 2026-12-12 00:00+08:00 = 2026-12-11T16:00:00Z)
+  // and strict rejection of booleans, arrays, and 10-digit Unix seconds
+  const dateParsed = await (
+    await req(`/api/admin/members/${legacy.member.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: { usageSince: '2026-12-12' },
+    })
+  ).json();
+  assert.equal(dateParsed.usageSince, Date.UTC(2026, 11, 11, 16, 0, 0));
+  for (const invalidSince of [true, [1234567890000], 1700000000, '2026-02-31']) {
+    const badRes = await req(`/api/admin/members/${legacy.member.id}`, {
+      method: 'PATCH',
+      headers: adminHeaders,
+      body: { usageSince: invalidSince },
+    });
+    assert.equal(badRes.status, 400, `invalid usageSince ${JSON.stringify(invalidSince)} must be rejected`);
+  }
+
+  // Admin UI includes usageSince, board timezone attribute, purgeBeforeUsageSince, and edit-form reset
+  const html = renderDashboardHtml({ boardTitle: 'Cutoff UI' });
+  assert.ok(html.includes('data-f="usageSince"'));
+  assert.ok(html.includes('data-tz-min='));
+  assert.ok(html.includes('data-f="purgeBeforeUsageSince"'));
+  assert.ok(html.includes('resetMemberEditForm'));
 });

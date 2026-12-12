@@ -313,6 +313,33 @@ async function loadAdmin() {
             : '<button class="btn btn-sm" data-act="lock" data-id="' + esc(m.id) + '">' + esc(t('lockMember')) + '</button>')
         : '';
 
+      const curUsageSinceMs = m.usage_since != null && Number.isFinite(Number(m.usage_since)) && Number(m.usage_since) > 0 ? Number(m.usage_since) : null;
+      const tzMin = Number.isFinite(Number(data?.settings?.timezoneOffsetMin)) ? Number(data.settings.timezoneOffsetMin) : boardTzOffsetMin;
+      const fmtTzTag = (off) => {
+        const sign = off >= 0 ? '+' : '-';
+        const abs = Math.abs(off);
+        const hh = Math.floor(abs / 60);
+        const mm = abs % 60;
+        return 'UTC' + sign + hh + (mm ? ':' + String(mm).padStart(2, '0') : '');
+      };
+      const fmtBoardDtInput = (ms) => {
+        if (!ms) return '';
+        const d = new Date(ms + tzMin * 60_000);
+        if (Number.isNaN(d.getTime())) return '';
+        const p = (n) => String(n).padStart(2, '0');
+        return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + 'T' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+      };
+      const fmtUsageSinceShort = (ms) => {
+        if (!ms) return '';
+        const d = new Date(ms + tzMin * 60_000);
+        if (Number.isNaN(d.getTime())) return '';
+        const p = (n) => String(n).padStart(2, '0');
+        return (lang === 'zh' ? '起计 ' : 'since ') + p(d.getUTCMonth() + 1) + '/' + p(d.getUTCDate()) + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+      };
+      const usageSinceInputVal = fmtBoardDtInput(curUsageSinceMs);
+      const usageSinceMeta = curUsageSinceMs ? ' · ' + fmtUsageSinceShort(curUsageSinceMs) : '';
+      const tzTagStr = fmtTzTag(tzMin);
+
       return '<div class="member-admin-card" data-mid="' + esc(m.id) + '">' +
         '<div class="member-admin-row">' +
           '<div class="member-admin-info">' +
@@ -326,7 +353,7 @@ async function loadAdmin() {
               multiDevTag +
               (paused ? '<span class="ntag ntag-warn">' + esc(t('pausedTag')) + '</span>' : '') +
             '</div>' +
-            '<div class="member-admin-meta mono">' + esc(fmtAgo(m.last_seen_at)) + (qHint ? ' · ' + esc(qHint) : '') + esc(emailInfo) + (curLockReason ? ' · ' + esc(curLockReason) : '') + '</div>' +
+            '<div class="member-admin-meta mono">' + esc(fmtAgo(m.last_seen_at)) + (qHint ? ' · ' + esc(qHint) : '') + esc(usageSinceMeta) + esc(emailInfo) + (curLockReason ? ' · ' + esc(curLockReason) : '') + '</div>' +
           '</div>' +
           '<div class="member-admin-actions">' +
             lockActionBtn +
@@ -357,6 +384,11 @@ async function loadAdmin() {
           '<div class="row-2">' +
             '<div class="field"><label>' + esc(t('lockModeLbl')) + '</label><select data-f="lockMode"><option value="auto"' + (curLockMode === 'auto' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '跟随全局策略（默认）' : 'Follow group policy') + '</option><option value="locked"' + (curLockMode === 'locked' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '手动锁定（客户端拦截）' : 'Manual lock (block client)') + '</option><option value="unlocked"' + (curLockMode === 'unlocked' ? ' selected' : '') + '>' + esc(lang === 'zh' ? '豁免自动锁（允许继续用）' : 'Exempt from auto-lock') + '</option></select></div>' +
             '<div class="field"><label>' + esc(t('lockReasonLbl')) + '</label><input data-f="lockReason" maxlength="160" placeholder="' + esc(lang === 'zh' ? '如：本周已超额，周日重置后恢复' : 'e.g. Over weekly share until Sunday reset') + '" value="' + esc(curLockReason) + '" /></div>' +
+          '</div>' +
+          '<div class="field">' +
+            '<label>' + esc(t('usageSinceLbl')) + ' <span class="mono" style="opacity:.7">(' + esc(tzTagStr) + ')</span></label>' +
+            '<input data-f="usageSince" data-orig-val="' + esc(usageSinceInputVal) + '" data-tz-min="' + esc(String(tzMin)) + '" class="mono" type="datetime-local" value="' + esc(usageSinceInputVal) + '" />' +
+            '<label class="quota-unlock-check" style="margin-top:6px"><input type="checkbox" data-f="purgeBeforeUsageSince" /><span>' + esc(t('purgeBeforeSinceLbl')) + '</span></label>' +
           '</div>' +
           '<div class="field"><label>' + esc(t('emailLbl')) + '</label><input data-f="email" class="mono" autocomplete="off" placeholder="' + esc(editEmailPh) + '" value="" /></div>' +
           '<div style="display:flex;gap:6px;align-items:center">' +
@@ -1503,19 +1535,48 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
     }
     return;
   }
+  const resetMemberEditForm = (form, mid) => {
+    if (!form) return;
+    const savedM = (adminMembersCache || []).find((x) => x.id === mid);
+    if (savedM) {
+      const setVal = (f, v) => {
+        const el = form.querySelector('[data-f="' + f + '"]');
+        if (el) el.value = v;
+      };
+      setVal('name', savedM.name || '');
+      setVal('role', savedM.role === 'manager' ? 'manager' : 'member');
+      setVal('color', savedM.color || '#0891b2');
+      setVal('quotaPct', savedM.quota_pct ?? '');
+      setVal('lockMode', (savedM.lock && savedM.lock.rawMode) || savedM.lock_mode || 'auto');
+      setVal('lockReason', savedM.lock_reason || '');
+      setVal('email', '');
+    }
+    const sinceInp = form.querySelector('input[data-f="usageSince"]');
+    if (sinceInp) sinceInp.value = sinceInp.getAttribute('data-orig-val') || '';
+    const purgeChk = form.querySelector('input[data-f="purgeBeforeUsageSince"]');
+    if (purgeChk) purgeChk.checked = false;
+    const clearLockChk = form.querySelector('input[data-f="clearManualLock"]');
+    if (clearLockChk) clearLockChk.checked = false;
+    const errSpan = form.querySelector('[data-edit-err="' + mid + '"]');
+    if (errSpan) errSpan.textContent = '';
+  };
+
   if (act === 'edit') {
     const form = document.getElementById('edit-form-' + id);
     const isNowOpen = form?.classList.toggle('open');
-    if (isNowOpen) syncEditMemberQuotaHint(id, true);
-    else renderAdminQuotaSummaryBar();
+    if (isNowOpen) {
+      resetMemberEditForm(form, id);
+      syncEditMemberQuotaHint(id, true);
+    } else {
+      resetMemberEditForm(form, id);
+      renderAdminQuotaSummaryBar();
+    }
     return;
   }
   if (act === 'cancel-edit') {
     const form = document.getElementById('edit-form-' + id);
     form?.classList.remove('open');
-    const savedM = (adminMembersCache || []).find((x) => x.id === id);
-    const inp = form?.querySelector('input[data-f="quotaPct"]');
-    if (inp && savedM) inp.value = savedM.quota_pct ?? '';
+    resetMemberEditForm(form, id);
     syncEditMemberQuotaHint(id, false);
     renderAdminQuotaSummaryBar();
     return;
@@ -1548,14 +1609,45 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
       lockReason: clearingManualLock ? '' : val('lockReason').trim(),
       ...(clearingManualLock ? { lockUntil: null } : {}),
     };
+    const usageSinceEl = form.querySelector('input[data-f="usageSince"]');
+    if (usageSinceEl) {
+      const origSinceVal = usageSinceEl.getAttribute('data-orig-val') || '';
+      const nextSinceVal = usageSinceEl.value.trim();
+      if (nextSinceVal !== origSinceVal) {
+        if (nextSinceVal === '') {
+          patchBody.usageSince = null;
+        } else {
+          const dtM = nextSinceVal.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+          const elTzMin = Number(usageSinceEl.getAttribute('data-tz-min'));
+          const tzOffMs = (Number.isFinite(elTzMin) ? elTzMin : boardTzOffsetMin) * 60_000;
+          const parsedTs = dtM
+            ? Date.UTC(Number(dtM[1]), Number(dtM[2]) - 1, Number(dtM[3]), Number(dtM[4]), Number(dtM[5]), Number(dtM[6] || 0)) - tzOffMs
+            : new Date(nextSinceVal).getTime();
+          if (!Number.isFinite(parsedTs) || parsedTs <= 0) {
+            if (errSpan) errSpan.textContent = lang === 'zh' ? '起计时间格式无效' : 'Invalid cutoff datetime';
+            return;
+          }
+          patchBody.usageSince = parsedTs;
+        }
+      }
+    }
+    const purgeSinceChk = form.querySelector('input[data-f="purgeBeforeUsageSince"]');
+    if (purgeSinceChk && purgeSinceChk.checked) {
+      patchBody.purgeBeforeUsageSince = true;
+    }
     if (emailInput !== '') patchBody.email = emailInput;
     await withBtnLoading(btn, async () => {
       try {
-        await adminReq('/api/admin/members/' + encodeURIComponent(id), {
+        const res = await adminReq('/api/admin/members/' + encodeURIComponent(id), {
           method: 'PATCH',
           body: JSON.stringify(patchBody),
         });
-        showToast(lang === 'zh' ? '已保存成员设置' : 'Member updated');
+        const purged = Number(res?.purgedBeforeCutoff || 0);
+        showToast(
+          purged > 0
+            ? (lang === 'zh' ? '已保存成员设置，并清理 ' + purged + ' 条起计前历史记录' : 'Member updated & purged ' + purged + ' pre-cutoff buckets')
+            : (lang === 'zh' ? '已保存成员设置' : 'Member updated'),
+        );
         await loadAdmin();
         await fetchBoard({ silent: true });
       } catch (err) {
