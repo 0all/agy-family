@@ -2,6 +2,18 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.5] - 2026-12-12
+
+### Added
+- **Member usage attribution cutoff (`usage_since`, `#16`)** (`packages/worker/migrations/0016_member_usage_since.sql`, `packages/server-core/`, `packages/core/src/sync.mjs`, `packages/cli/`):
+  - New members automatically default to `usage_since = created_at` (existing legacy members remain `NULL` with full history intact), ignoring local pre-join buckets before `floor(usage_since / 1h)` while cleanly ACKing them so `usageThroughAt` coverage advances and legacy clients never loop in `pending-buckets.json`.
+  - Added Admin Console controls (`usageSince` in board timezone + `purgeBeforeUsageSince` checkbox with automatic `quota_solo_baselines` / `quota_solo_samples` cleanup and form-cancel reset) and `agy-family invite --since <ISO|YYYY-MM-DD|none>`.
+  - Narrowed client uploads after account attribution and added automatic `synced-hashes.json` / `pending-buckets.json` reconciliation so moving `usage_since` earlier or clearing it to `null` backfills automatically on the next delta sync.
+- **Full multi-family-group client support (`#17`)** (`packages/cli/src/client-state.mjs`, `packages/cli/src/pending-sync.mjs`, `packages/cli/src/hook.mjs`, `packages/cli/bin/agy-family.mjs`, `packages/cli/src/host.mjs`, `packages/core/src/quota.mjs`, `packages/core/src/sync-interval.mjs`):
+  - Losslessly upgraded `client.json` to v2 `memberships[]` (mirroring active top-level fields for full backward compatibility) with isolated per-membership state directories (`~/.config/agy-family/memberships/<id>/`), cross-process SQLite config locking (`client-config.lock.db`), and Windows `EBUSY`-safe cleanup.
+  - Distinct bound Google emails across multiple boards now coexist automatically without silent overwrite; same-email or unbound conflicts raise `MEMBERSHIP_CONFLICT` unless `--force` is passed (with interactive confirmation in TTY).
+  - Enabled automatic per-account routing in `PreInvocation` (with fail-closed protection when active account cannot be detected, while confirmed personal accounts pass through), concurrent multi-group `/family sync`, multi-group `Stop` / `drain-pending` fan-out, per-board `statusline` matching, zero cross-board quota leakage, and multi-group `ls`, `open`, `status`, `audit`, and `leave [group|--all]`.
+
 ## [0.7.4] - 2026-12-11
 
 ### Fixed
