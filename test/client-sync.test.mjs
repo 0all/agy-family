@@ -683,7 +683,7 @@ test('new member first CLI join narrows scan by usage_since so pre-join local co
     adminKey: 'fixture',
     path: '/api/admin/members',
     method: 'POST',
-    body: { name: 'Newbie', email },
+    body: { name: 'Newbie', email, usageSince: 'now' },
   });
   assert.ok(Number(created.member.usageSince) > 0);
 
@@ -922,7 +922,7 @@ test('clearing usage_since to null backfills historical buckets on normal delta 
     adminKey: 'fixture',
     path: '/api/admin/members',
     method: 'POST',
-    body: { name: 'Backfiller', email: familyEmail },
+    body: { name: 'Backfiller', email: familyEmail, usageSince: 'now' },
   });
   await runCli(home, origin, ['join', created.inviteUri, '--no-hook']);
   let sum = Number((await server.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [created.member.id]))?.n || 0);

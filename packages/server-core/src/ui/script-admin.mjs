@@ -1633,7 +1633,27 @@ document.getElementById('adminMemberList').addEventListener('click', async (e) =
     }
     const purgeSinceChk = form.querySelector('input[data-f="purgeBeforeUsageSince"]');
     if (purgeSinceChk && purgeSinceChk.checked) {
-      patchBody.purgeBeforeUsageSince = true;
+      const savedM = (adminMembersCache || []).find((x) => x.id === id);
+      const effectiveSince = Object.prototype.hasOwnProperty.call(patchBody, 'usageSince')
+        ? patchBody.usageSince
+        : (savedM && savedM.usage_since ? Number(savedM.usage_since) : null);
+      if (effectiveSince) {
+        const elTzMin = Number(usageSinceEl?.getAttribute('data-tz-min'));
+        const tzMinForConfirm = Number.isFinite(elTzMin) ? elTzMin : boardTzOffsetMin;
+        const dConfirm = new Date(effectiveSince + tzMinForConfirm * 60_000);
+        const pad2 = (n) => String(n).padStart(2, '0');
+        const cutoffLabel = Number.isNaN(dConfirm.getTime())
+          ? ''
+          : dConfirm.getUTCFullYear() + '-' + pad2(dConfirm.getUTCMonth() + 1) + '-' + pad2(dConfirm.getUTCDate()) + ' ' + pad2(dConfirm.getUTCHours()) + ':' + pad2(dConfirm.getUTCMinutes());
+        const confirmMsg =
+          lang === 'zh'
+            ? '确定永久删除该成员在 ' + (cutoffLabel || '起计时间') + ' 之前已入库的历史用量记录吗？此操作不可撤销。'
+            : 'Permanently delete historical usage buckets recorded before ' + (cutoffLabel || 'the cutoff') + ' for this member? This cannot be undone.';
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmMsg)) {
+          return;
+        }
+        patchBody.purgeBeforeUsageSince = true;
+      }
     }
     if (emailInput !== '') patchBody.email = emailInput;
     await withBtnLoading(btn, async () => {

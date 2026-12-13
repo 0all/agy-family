@@ -5604,7 +5604,7 @@ test('three-state member presence separates real-time online (15m) from idle and
   assert.ok(html.includes("idle: 'Idle'"));
 });
 
-test('member usage_since cutoff (#16): defaults to created_at, skips & ACKs pre-join buckets while advancing coverage, preserves NULL legacy members, and supports Admin PATCH + purge', async (t) => {
+test('member usage_since cutoff (#16 / PR #18): defaults to NULL, supports usageSince="now", skips & ACKs pre-join buckets while advancing coverage, rejects future timestamps, and supports Admin PATCH + purge', async (t) => {
   const db = createSqliteAdapter(':memory:');
   t.after(() => db.close());
   const joinTs = Date.UTC(2026, 11, 12, 10, 30, 0);
@@ -5629,16 +5629,24 @@ test('member usage_since cutoff (#16): defaults to created_at, skips & ACKs pre-
       }),
     );
 
-  // 1. Default new member gets usage_since = created_at
+  // 1. Explicit usageSince: 'now' sets usage_since = created_at (used when adding a brand-new mid-cycle member)
   const newbie = await (
     await req('/api/admin/members', {
       method: 'POST',
       headers: adminHeaders,
-      body: { name: 'Newbie' },
+      body: { name: 'Newbie', usageSince: 'now' },
     })
   ).json();
   assert.equal(newbie.member.usageSince, joinTs);
   assert.equal(newbie.member.createdAt, joinTs);
+
+  // Reject future usageSince (> now + 5m) on POST to prevent typo years from silently dropping all usage
+  const futurePost = await req('/api/admin/members', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: { name: 'FutureTypo', usageSince: joinTs + 10 * 60_000 },
+  });
+  assert.equal(futurePost.status, 400);
 
   // /api/auth/me, /api/member/status, and /api/admin/overview all expose usageSince / usage_since
   const me = await (await req('/api/auth/me', { headers: { Authorization: `Bearer ${newbie.token}` } })).json();
@@ -5689,12 +5697,13 @@ test('member usage_since cutoff (#16): defaults to created_at, skips & ACKs pre-
   const afterRotate = await db.get('SELECT usage_since FROM members WHERE id = ?', [newbie.member.id]);
   assert.equal(afterRotate.usage_since, joinTs);
 
-  // 3. Legacy member (usage_since = NULL) keeps full history, and Admin PATCH + purgeBeforeUsageSince cleans pre-cutoff rows
+  // 3. Omitting usageSince defaults to NULL (preserves in-cycle history on initial setup),
+  //    and Admin PATCH + purgeBeforeUsageSince cleans pre-cutoff rows
   const legacy = await (
     await req('/api/admin/members', {
       method: 'POST',
       headers: adminHeaders,
-      body: { name: 'Legacy', usageSince: null },
+      body: { name: 'Legacy' },
     })
   ).json();
   assert.equal(legacy.member.usageSince, null);
@@ -5762,7 +5771,7 @@ test('member usage_since cutoff (#16): defaults to created_at, skips & ACKs pre-
     })
   ).json();
   assert.equal(dateParsed.usageSince, Date.UTC(2026, 11, 11, 16, 0, 0));
-  for (const invalidSince of [true, [1234567890000], 1700000000, '2026-02-31']) {
+  for (const invalidSince of [true, [1234567890000], 1700000000, '2026-02-31', joinTs + 10 * 60_000, '2027-01-01']) {
     const badRes = await req(`/api/admin/members/${legacy.member.id}`, {
       method: 'PATCH',
       headers: adminHeaders,
@@ -5771,10 +5780,118 @@ test('member usage_since cutoff (#16): defaults to created_at, skips & ACKs pre-
     assert.equal(badRes.status, 400, `invalid usageSince ${JSON.stringify(invalidSince)} must be rejected`);
   }
 
-  // Admin UI includes usageSince, board timezone attribute, purgeBeforeUsageSince, and edit-form reset
+  // Admin UI includes opt-in Add Member checkbox (unchecked by default), usageSince edit input,
+  // board timezone attribute, purgeBeforeUsageSince with confirm() dialog, and edit-form reset
   const html = renderDashboardHtml({ boardTitle: 'Cutoff UI' });
+  assert.ok(html.includes('id="newMemberUsageSinceNow"'));
+  assert.ok(!html.includes('id="newMemberUsageSinceNow" checked'));
   assert.ok(html.includes('data-f="usageSince"'));
   assert.ok(html.includes('data-tz-min='));
   assert.ok(html.includes('data-f="purgeBeforeUsageSince"'));
+  assert.ok(html.includes('window.confirm(confirmMsg)'));
   assert.ok(html.includes('resetMemberEditForm'));
+});
+
+test('resolveFamilyQuotas (#21): splits exact remainder to 100%, returns 0% when pinned fills 100%, avoids 0.1% floor inflation, and preserves precision in downstream checks', async (t) => {
+  const { computeSubscriptionQuotaAllocation, roundQuotaDisplayPct } = await import('../packages/server-core/src/stats.mjs');
+  const sum = (arr) => arr.reduce((a, b) => a + b, 0);
+
+  // 1. 6 auto members: exact 100/6 each -> sum === 100 (not 6 * 16.7 = 100.2)
+  const q6 = resolveFamilyQuotas(Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, quota_pct: null })));
+  const s6 = [...q6.values()].map((x) => x.quotaPct);
+  assert.ok(Math.abs(sum(s6) - 100) < 1e-9, `6 auto shares must sum to 100, got ${sum(s6)}`);
+  for (const v of s6) assert.ok(Math.abs(v - 100 / 6) < 1e-9);
+
+  // 2. 3 auto members: exact 100/3 each -> sum === 100 (not 3 * 33.3 = 99.9)
+  const q3 = resolveFamilyQuotas(Array.from({ length: 3 }, (_, i) => ({ id: `m${i}`, quota_pct: null })));
+  const s3 = [...q3.values()].map((x) => x.quotaPct);
+  assert.ok(Math.abs(sum(s3) - 100) < 1e-9, `3 auto shares must sum to 100, got ${sum(s3)}`);
+  for (const v of s3) assert.ok(Math.abs(v - 100 / 3) < 1e-9);
+
+  // 3. 1 pinned 100% + 5 auto: remaining is 0 -> auto members get 0% (not 5 * 0.1 = 100.5%)
+  const qFull = resolveFamilyQuotas([100, null, null, null, null, null].map((quota_pct, i) => ({ id: `m${i}`, quota_pct })));
+  const sFull = [...qFull.values()].map((x) => x.quotaPct);
+  assert.deepEqual(sFull, [100, 0, 0, 0, 0, 0]);
+  assert.equal(sum(sFull), 100);
+
+  // 4. 1 pinned 99.9% + 5 auto: remaining 0.1% split evenly as 0.02% each (not 5 * 0.1 = 100.4%)
+  const qTiny = resolveFamilyQuotas([99.9, null, null, null, null, null].map((quota_pct, i) => ({ id: `m${i}`, quota_pct })));
+  const sTiny = [...qTiny.values()].map((x) => x.quotaPct);
+  assert.equal(sTiny[0], 99.9);
+  for (let i = 1; i < 6; i++) assert.ok(Math.abs(sTiny[i] - 0.02) < 1e-9, `expected 0.02, got ${sTiny[i]}`);
+  assert.ok(Math.abs(sum(sTiny) - 100) < 1e-9);
+
+  // 5. Explicit 0% control case: [0, null, null] -> [0, 50, 50]
+  const qCtrl = resolveFamilyQuotas([0, null, null].map((quota_pct, i) => ({ id: `m${i}`, quota_pct })));
+  assert.deepEqual([...qCtrl.values()].map((x) => x.quotaPct), [0, 50, 50]);
+
+  // 6. Display rounding keeps clean 1-decimal for >= 0.1% without collapsing tiny positive shares (0.02%) to 0
+  assert.equal(roundQuotaDisplayPct(100 / 6), 16.7);
+  assert.equal(roundQuotaDisplayPct(100 / 3), 33.3);
+  assert.equal(roundQuotaDisplayPct(0.02), 0.02);
+  assert.equal(roundQuotaDisplayPct(0), 0);
+
+  // 7. Downstream evaluateQuotaProgress & computeSubscriptionQuotaAllocation respect exact 0.02% and 100/6 shares
+  const poolTinyOver = evaluateQuotaProgress({ usedUsd: 0.03, totalUsd: 100, quotaPct: 0.02, memberCount: 6, poolTotalCredits: 10_000, creditsPerUsd: 100 });
+  assert.equal(poolTinyOver.quotaStatus, 'over', '0.03% pool usage against 0.02% quota must be over, not inflated to 0.1%');
+  assert.equal(poolTinyOver.quotaUsedPct, 150);
+
+  const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const resetAt = now + 3 * 24 * 3_600_000;
+  const hourMs = Date.UTC(2026, 11, 12, 11, 0, 0);
+  const sixMembers = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, name: `M${i}`, active: 1, quota_pct: null }));
+  const sixDevices = sixMembers.map((m) => ({ member_id: m.id, device_id: `dev_${m.id}`, last_seen_at: now, through_at: now }));
+  const equalBuckets = sixMembers.map((m) => ({
+    member_id: m.id,
+    device_id: `dev_${m.id}`,
+    bucket_hour_ms: hourMs,
+    source: 'cli',
+    model: 'Gemini 4 Neon',
+    input_tokens: 1_000_000,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    steps: 10,
+    est_usd: 10,
+  }));
+  const alloc6 = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: { configured: true, observedAt: now, gemini: { weeklyPct: 0, weeklyResetAt: resetAt }, thirdParty: {} },
+    buckets: equalBuckets,
+    membersRaw: sixMembers,
+    devices: sixDevices,
+    quotasMap: q6,
+    now,
+  });
+  // Exact 1/6 of 100% consumed equals 100% of each member's 100/6 share -> warn (at limit, not false over)
+  assert.equal(alloc6.byMemberId.get('m0').quotaStatus, 'warn');
+  assert.equal(alloc6.byMemberId.get('m0').quotaUsedPct, 100);
+
+  // Exceeding 1/6 (16.7% consumed out of 16.6667% share) must trigger over, not hide behind 16.7% rounding!
+  const overBuckets = [
+    { ...equalBuckets[0], est_usd: 16.7, input_tokens: 1_670_000 },
+    { ...equalBuckets[1], est_usd: 83.3, input_tokens: 8_330_000 },
+  ];
+  const alloc6Over = computeSubscriptionQuotaAllocation({
+    masterSubscriptionQuota: { configured: true, observedAt: now, gemini: { weeklyPct: 0, weeklyResetAt: resetAt }, thirdParty: {} },
+    buckets: overBuckets,
+    membersRaw: sixMembers,
+    devices: sixDevices,
+    quotasMap: q6,
+    now,
+  });
+  assert.equal(alloc6Over.byMemberId.get('m0').quotaStatus, 'over');
+  assert.equal(alloc6Over.byMemberId.get('m0').quotaUsedPct, 100.2);
+
+  // End-to-end API board check: 99.9% + 5 auto members exposes 0.02% (never collapsed to 0%)
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  const app = createApp({ db, adminKey: 'q21-key', nowFn: () => now });
+  const ah = { 'X-Admin-Key': 'q21-key', 'Content-Type': 'application/json' };
+  await app(new Request('https://q21.example.test/api/admin/members', { method: 'POST', headers: ah, body: JSON.stringify({ name: 'Big', quotaPct: 99.9 }) }));
+  for (let i = 1; i <= 5; i++) {
+    await app(new Request('https://q21.example.test/api/admin/members', { method: 'POST', headers: ah, body: JSON.stringify({ name: `Auto${i}` }) }));
+  }
+  const board = await (await app(new Request('https://q21.example.test/api/board?period=today'))).json();
+  const autoRows = board.members.filter((m) => m.isAutoQuota);
+  assert.equal(autoRows.length, 5);
+  for (const row of autoRows) assert.equal(row.quotaPct, 0.02);
 });

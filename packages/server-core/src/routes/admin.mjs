@@ -42,6 +42,7 @@ import {
   normalizeMemberLockMode,
   normalizeSubscriptionQuotaPayload,
   resolveFamilyQuotas,
+  roundQuotaDisplayPct,
   sanitizeLockReason,
   syncServerPricingCache,
 } from '../stats.mjs';
@@ -68,28 +69,36 @@ function validateQuotaPctInput(rawVal) {
 }
 
 const MIN_PLAUSIBLE_USAGE_SINCE_MS = Date.UTC(2000, 0, 1);
+const MAX_FUTURE_USAGE_SINCE_SKEW_MS = 5 * 60_000;
 
-function parseUsageSinceInput(raw, { timezoneOffsetMin = 480 } = {}) {
+function parseUsageSinceInput(raw, { timezoneOffsetMin = 480, now = Date.now() } = {}) {
   if (raw === undefined) return { provided: false, value: undefined, error: '' };
   if (raw === null || raw === '') return { provided: true, value: null, error: '' };
-  const tzOffMs = (Number.isFinite(Number(timezoneOffsetMin)) ? Number(timezoneOffsetMin) : 480) * 60_000;
-  if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw < MIN_PLAUSIBLE_USAGE_SINCE_MS) {
+  const nowMs = Number.isFinite(Number(now)) ? Math.floor(Number(now)) : Date.now();
+  const maxAllowedMs = nowMs + MAX_FUTURE_USAGE_SINCE_SKEW_MS;
+  const validateTs = (ts) => {
+    if (!Number.isFinite(ts) || ts < MIN_PLAUSIBLE_USAGE_SINCE_MS) {
       return { provided: true, value: null, error: '计入起始时间必须为有效的毫秒级时间戳（2000 年以后）。' };
     }
-    return { provided: true, value: Math.floor(raw), error: '' };
+    if (ts > maxAllowedMs) {
+      return { provided: true, value: null, error: '计入起始时间不能晚于当前时间。' };
+    }
+    return { provided: true, value: Math.floor(ts), error: '' };
+  };
+  const tzOffMs = (Number.isFinite(Number(timezoneOffsetMin)) ? Number(timezoneOffsetMin) : 480) * 60_000;
+  if (typeof raw === 'number') {
+    return validateTs(raw);
   }
   if (typeof raw !== 'string') {
     return { provided: true, value: null, error: '计入起始时间格式无效，请提供日期时间字符串或毫秒时间戳。' };
   }
   const trimmed = raw.trim();
   if (!trimmed) return { provided: true, value: null, error: '' };
+  if (trimmed.toLowerCase() === 'now') {
+    return { provided: true, value: nowMs, error: '' };
+  }
   if (/^\d+$/.test(trimmed)) {
-    const n = Number(trimmed);
-    if (Number.isFinite(n) && n >= MIN_PLAUSIBLE_USAGE_SINCE_MS) {
-      return { provided: true, value: Math.floor(n), error: '' };
-    }
-    return { provided: true, value: null, error: '计入起始时间必须为有效的毫秒级时间戳（2000 年以后）。' };
+    return validateTs(Number(trimmed));
   }
   const localDtMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?$/);
   if (localDtMatch) {
@@ -116,11 +125,14 @@ function parseUsageSinceInput(raw, { timezoneOffsetMin = 480 } = {}) {
     if (ts < MIN_PLAUSIBLE_USAGE_SINCE_MS) {
       return { provided: true, value: null, error: '计入起始时间不能早于 2000 年。' };
     }
+    if (ts > maxAllowedMs) {
+      return { provided: true, value: null, error: '计入起始时间不能晚于当前时间。' };
+    }
     return { provided: true, value: ts, error: '' };
   }
   const parsed = Date.parse(trimmed);
-  if (Number.isFinite(parsed) && parsed >= MIN_PLAUSIBLE_USAGE_SINCE_MS) {
-    return { provided: true, value: Math.floor(parsed), error: '' };
+  if (Number.isFinite(parsed)) {
+    return validateTs(parsed);
   }
   return { provided: true, value: null, error: '计入起始时间格式无效，请提供有效日期时间或毫秒时间戳。' };
 }
@@ -239,7 +251,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
         expected_email_hash: m.expected_email_hash || null,
         account_bound: Boolean(m.expected_email_hash),
         account_status: m.expected_email_hash ? m.last_account_status || 'unknown' : 'unbound',
-        effective_quota_pct: q ? q.quotaPct : 0,
+        effective_quota_pct: q ? roundQuotaDisplayPct(q.quotaPct) : 0,
         is_auto_quota: q ? q.isAutoQuota : m.quota_pct === null || m.quota_pct === undefined,
         lock,
         versionReports: reports.get(m.id) || [],
@@ -335,11 +347,11 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     const weeklyCap = body.weeklyCapUsd === null || body.weeklyCapUsd === undefined ? null : Math.max(0, Number(body.weeklyCapUsd));
     const cycleCap = body.cycleCapUsd === null || body.cycleCapUsd === undefined ? null : Math.max(0, Number(body.cycleCapUsd));
     const settings = await loadSettings(db, envDefaults);
-    const usageSinceParsed = parseUsageSinceInput(body.usageSince, { timezoneOffsetMin: settings.timezoneOffsetMin });
+    const usageSinceParsed = parseUsageSinceInput(body.usageSince, { timezoneOffsetMin: settings.timezoneOffsetMin, now });
     if (usageSinceParsed.error) {
       return adminJsonRes({ error: usageSinceParsed.error }, 400);
     }
-    const usageSince = usageSinceParsed.provided ? usageSinceParsed.value : now;
+    const usageSince = usageSinceParsed.provided ? usageSinceParsed.value : null;
 
     const id = randomId('mem');
     const token = randomToken('agf');
@@ -608,6 +620,7 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       const settingsForPatch = body.usageSince !== undefined ? await loadSettings(db, envDefaults) : null;
       const usageSinceParsed = parseUsageSinceInput(body.usageSince, {
         timezoneOffsetMin: settingsForPatch?.timezoneOffsetMin ?? 480,
+        now,
       });
       if (usageSinceParsed.error) {
         return adminJsonRes({ error: usageSinceParsed.error }, 400);

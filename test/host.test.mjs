@@ -336,6 +336,26 @@ test('interactive CLI prompt discovers deduplicated local accounts and supports 
     assert.match(list[1].sourceLabel, /CLI/);
     assert.match(list[2].sourceLabel, /已绑定主号/);
 
+    // Also discovers Antigravity 2.x standalone IDE account independently alongside Desktop App (#19)
+    const { DatabaseSync } = await import('node:sqlite');
+    const ideGlobalDir = join(fakeHome, 'Library', 'Application Support', 'Antigravity IDE', 'User', 'globalStorage');
+    mkdirSync(ideGlobalDir, { recursive: true });
+    const ideDb = new DatabaseSync(join(ideGlobalDir, 'state.vscdb'));
+    ideDb.exec('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
+    ideDb
+      .prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)')
+      .run(
+        'google.google-antigravity',
+        Buffer.from(JSON.stringify({ 'antigravity-storage': { 'agy.onboarding.lastLoginUsername': 'active.ide@gmail.com' } }), 'utf8'),
+      );
+    ideDb.close();
+    const listWithIde = await discoverLocalAccountCandidates({ home: fakeHome, platform: 'darwin', env: {} });
+    assert.deepEqual(
+      listWithIde.map((c) => c.email),
+      ['active.desk@gmail.com', 'active.ide@gmail.com', 'active.cli@gmail.com', 'family.master@gmail.com'],
+    );
+    assert.match(listWithIde[1].sourceLabel, /IDE 当前登录/);
+
     // 1. Raw-TTY ↑/↓ arrow key test: move down twice then Enter -> selects item[2]
     const rawIn = new PassThrough();
     rawIn.isTTY = true;

@@ -430,7 +430,7 @@ function buildLockBlockedResponse(plainMessage) {
 
 export function detectHookSurface(payload) {
   const hint = `${String(payload?.transcriptPath || '')} ${String(payload?.artifactDirectoryPath || '')}`.toLowerCase();
-  if (/[\\/]antigravity-ide[\\/]/.test(hint)) return 'desktop';
+  if (/[\\/]antigravity-ide[\\/]/.test(hint)) return 'ide';
   if (/[\\/]antigravity-cli[\\/]/.test(hint)) return 'cli';
   if (/[\\/]antigravity[\\/]/.test(hint)) return 'desktop';
   return 'cli';
@@ -444,14 +444,16 @@ async function isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, n
   try {
     const detected = await detectLocalActiveAccountHash({
       home,
-      clientKind: surface === 'desktop' ? 'extension' : 'cli',
+      clientKind: surface === 'desktop' || surface === 'ide' ? 'extension' : 'cli',
       expectedEmailHash: expected,
       now,
     });
     const slotHash = normalizeSha256Hex(
-      surface === 'desktop'
-        ? detected?.bySource?.desktop || detected?.emailHash || ''
-        : detected?.bySource?.cli || detected?.emailHash || '',
+      surface === 'ide'
+        ? detected?.bySource?.ide || detected?.bySource?.desktop || detected?.emailHash || ''
+        : surface === 'desktop'
+          ? detected?.bySource?.desktopApp || detected?.bySource?.desktop || detected?.emailHash || ''
+          : detected?.bySource?.cli || detected?.emailHash || '',
     );
     return Boolean(slotHash && slotHash !== expected);
   } catch {
@@ -886,7 +888,7 @@ async function pickHookMembership({
     try {
       const detected = await detectLocalActiveAccountHash({
         home,
-        clientKind: surface === 'desktop' ? 'extension' : 'cli',
+        clientKind: surface === 'desktop' || surface === 'ide' ? 'extension' : 'cli',
         now,
         freshSystemCredential,
       });

@@ -218,7 +218,7 @@ Host Your Own Board (Family Manager — supports multiple family groups):
                                                 List, switch, link, or unlink hosted family group boards on this machine
   agy-family master [bind|sync|set|status|unlink] [--group <group>] [--email <gmail>] [--refresh]
                                                 Bind master account & auto-refresh live 5h / weekly quota on each sync (0 tokens, zero secrets)
-  agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <ISO|YYYY-MM-DD|none>] [--role member|manager]
+  agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]
                                                 Create a member and print their ready-to-paste one-line join command
   agy-family serve [--port 8787] [--db path] [--admin-key <key>] [--title "..."]
                                                 Start a self-hosted Node.js + SQLite board server locally or on a VPS
@@ -1941,7 +1941,7 @@ async function main() {
     }
     const memberName = pos.join(' ').trim();
     if (!memberName) {
-      console.error('Usage: agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <ISO|YYYY-MM-DD|none>] [--role member|manager]');
+      console.error('Usage: agy-family invite <name> [--group <group>] [--email <gmail>] [--quota <pct>] [--since <now|ISO|YYYY-MM-DD|none>] [--role member|manager]');
       process.exit(1);
     }
     const groupSelector = readFlag(args, '--group') || readFlag(args, '--host');

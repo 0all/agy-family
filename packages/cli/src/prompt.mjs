@@ -3,7 +3,6 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import readline from 'node:readline';
 import {
   defaultDesktopAppStoragePaths,
@@ -11,41 +10,10 @@ import {
   hashEmailSha256,
   maskEmailHint,
   normalizeEmail,
+  readEmailFromCliTokenFile,
+  readEmailFromIdeStateDb,
 } from '../../core/src/account.mjs';
 import { readMasterConfig } from '../../core/src/quota.mjs';
-import { loadSqliteAsync } from '../../core/src/quiet-sqlite-warning.mjs';
-
-function decodeJwtEmail(jwt) {
-  if (typeof jwt !== 'string' || !jwt.includes('.')) return '';
-  try {
-    const part = jwt.trim().split('.')[1];
-    if (!part) return '';
-    const claims = JSON.parse(Buffer.from(part, 'base64url').toString('utf8'));
-    return normalizeEmail(claims?.email || '');
-  } catch {
-    return '';
-  }
-}
-
-function readCliEmail(home) {
-  const tokPath = join(home, '.gemini', 'jetski-standalone-oauth-token');
-  if (!existsSync(tokPath)) return '';
-  try {
-    let raw = readFileSync(tokPath, 'utf8').trim();
-    const prefix = 'go-keyring-base64:';
-    if (raw.startsWith(prefix)) {
-      raw = Buffer.from(raw.slice(prefix.length), 'base64').toString('utf8').trim();
-    }
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return '';
-    return (
-      normalizeEmail(parsed.id_token_email || parsed.email || parsed.token?.email || '') ||
-      decodeJwtEmail(parsed.id_token || parsed.token?.id_token || '')
-    );
-  } catch {
-    return '';
-  }
-}
 
 function readDesktopAppStorageEmail({ home, platform, env }) {
   for (const filePath of defaultDesktopAppStoragePaths({ home, platform, env })) {
@@ -71,26 +39,8 @@ function readDesktopAppStorageEmail({ home, platform, env }) {
 
 async function readDesktopStateDbEmail({ home, platform, env }) {
   for (const dbPath of defaultIdeStateDbPaths({ home, platform, env })) {
-    if (!dbPath || !existsSync(dbPath)) continue;
-    let db;
-    try {
-      const { DatabaseSync } = await loadSqliteAsync();
-      db = new DatabaseSync(dbPath, { readOnly: true });
-      const row = db.prepare("SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus'").get();
-      if (row?.value) {
-        const parsed = JSON.parse(String(row.value));
-        const email = normalizeEmail(parsed?.email || parsed?.account?.email || '');
-        if (email) return email;
-      }
-    } catch {
-      // Ignore locked or unavailable state DB.
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        // Ignore close errors.
-      }
-    }
+    const email = await readEmailFromIdeStateDb(dbPath);
+    if (email) return email;
   }
   return '';
 }
@@ -124,9 +74,11 @@ export async function discoverLocalAccountCandidates({
     if (isActive) entry.isActive = true;
   };
 
-  const desktopEmail = readDesktopAppStorageEmail({ home, platform, env }) || (await readDesktopStateDbEmail({ home, platform, env }));
-  const cliEmail = readCliEmail(home);
+  const desktopEmail = readDesktopAppStorageEmail({ home, platform, env });
+  const ideEmail = await readDesktopStateDbEmail({ home, platform, env });
+  const cliEmail = readEmailFromCliTokenFile(home).email;
   if (desktopEmail) add(desktopEmail, 'Desktop', true);
+  if (ideEmail) add(ideEmail, 'IDE', true);
   if (cliEmail) add(cliEmail, 'CLI', true);
 
   try {
@@ -137,8 +89,8 @@ export async function discoverLocalAccountCandidates({
   }
 
   const list = Array.from(byEmail.values()).map((entry) => {
-    const activeSources = entry.sources.filter((s) => s === 'Desktop' || s === 'CLI');
-    const extraSources = entry.sources.filter((s) => s !== 'Desktop' && s !== 'CLI');
+    const activeSources = entry.sources.filter((s) => s === 'Desktop' || s === 'IDE' || s === 'CLI');
+    const extraSources = entry.sources.filter((s) => s !== 'Desktop' && s !== 'IDE' && s !== 'CLI');
     const parts = [];
     if (activeSources.length > 0) parts.push(`${activeSources.join(' / ')} 当前登录`);
     for (const s of extraSources) parts.push(s);

@@ -5,18 +5,20 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   defaultDesktopAppStoragePaths,
+  defaultIdeStateDbPaths,
   extractEmailFromSystemCredentialSecret,
   hashEmailSha256,
   maskEmailHint,
   normalizeEmail,
   normalizeSha256Hex,
   readEmailFromCliTokenFile,
+  readEmailFromIdeStateDbSync,
 } from './account.mjs';
 import { normalizeBaseUrl } from './invite.mjs';
 import { readAntigravitySystemCredentialSecret, resolvePowerShellBinary } from './system-credential.mjs';
@@ -197,15 +199,42 @@ export function readLocalActiveEmailHint({
     };
   }
 
-  // Fallback: Antigravity 2.0 Desktop app_storage.json
+  // Fallback: compare Antigravity Desktop App (`app_storage.json`) and Antigravity IDE (`state.vscdb`),
+  // choosing whichever was updated more recently (Desktop App wins ties for deterministic compatibility).
+  const guiCandidates = [];
   for (const fp of defaultDesktopAppStoragePaths({ home, platform, env })) {
     const parsed = readJsonSafe(fp);
     const email = normalizeEmail(
       parsed?.['agy.onboarding.lastLoginUsername'] || parsed?.['agy.auth.email'] || parsed?.email || '',
     );
     if (email) {
-      return { email, emailHash: hashEmailSha256(email), maskedEmail: maskEmailHint(email), source: 'desktop-app-storage' };
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(fp).mtimeMs || 0;
+      } catch {}
+      guiCandidates.push({ email, mtimeMs, source: 'desktop-app-storage' });
+      break;
     }
+  }
+  for (const dbPath of defaultIdeStateDbPaths({ home, platform, env })) {
+    const email = readEmailFromIdeStateDbSync(dbPath);
+    if (email) {
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(dbPath).mtimeMs || 0;
+      } catch {}
+      guiCandidates.push({ email, mtimeMs, source: 'ide-state' });
+      break;
+    }
+  }
+  if (guiCandidates.length > 0) {
+    const bestGui = guiCandidates.reduce((best, cur) => (cur.mtimeMs > best.mtimeMs ? cur : best), guiCandidates[0]);
+    return {
+      email: bestGui.email,
+      emailHash: hashEmailSha256(bestGui.email),
+      maskedEmail: maskEmailHint(bestGui.email),
+      source: bestGui.source,
+    };
   }
 
   // Fallback on Windows: agy CLI (1.5+) stores its OAuth credential in Windows Credential Manager (`gemini:antigravity`).

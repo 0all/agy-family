@@ -13,7 +13,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, sta
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { estimateUsageUsd } from './pricing.mjs';
-import { loadSqliteAsync } from './quiet-sqlite-warning.mjs';
+import { loadSqliteAsync, loadSqliteSync } from './quiet-sqlite-warning.mjs';
 import { decodeCredentialJson, readAntigravitySystemCredentialSecret } from './system-credential.mjs';
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
@@ -124,7 +124,7 @@ export function writeActiveAccountCache(
       emailHash: cleanHash,
       source: entry.source,
       observedAt: now,
-      ...(slot === 'desktop' || slot === 'cli' ? { [slot]: entry } : {}),
+      ...(slot === 'desktop' || slot === 'ide' || slot === 'cli' ? { [slot]: entry } : {}),
     };
     writeAccountCacheAtomic(cacheFile, next);
     return true;
@@ -136,7 +136,7 @@ export function writeActiveAccountCache(
 function readActiveAccountCache(home, now) {
   try {
     const cacheFile = join(home, '.config', 'agy-family', 'active-account.json');
-    if (!existsSync(cacheFile)) return { any: '', desktop: '', cli: '', systemCred: null };
+    if (!existsSync(cacheFile)) return { any: '', desktop: '', ide: '', cli: '', systemCred: null };
     const cached = JSON.parse(readFileSync(cacheFile, 'utf8')) || {};
     const fresh = (entry) =>
       entry &&
@@ -156,11 +156,12 @@ function readActiveAccountCache(home, now) {
     return {
       any: fresh(cached),
       desktop: fresh(cached.desktop),
+      ide: fresh(cached.ide),
       cli: fresh(cached.cli),
       systemCred,
     };
   } catch {
-    return { any: '', desktop: '', cli: '', systemCred: null };
+    return { any: '', desktop: '', ide: '', cli: '', systemCred: null };
   }
 }
 
@@ -272,17 +273,25 @@ export function defaultDesktopAppStoragePaths({
   return [join(xdg, 'Antigravity', 'app_storage.json')];
 }
 
+const IDE_USER_DATA_DIR_NAMES = ['Antigravity IDE', 'Antigravity'];
+
 export function defaultIdeStateDbPaths({ home = homedir(), platform = process.platform, env = process.env } = {}) {
   const useEnvDirs = home === homedir() || env !== process.env;
   if (platform === 'darwin') {
-    return [join(home, 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb')];
+    return IDE_USER_DATA_DIR_NAMES.map((dir) =>
+      join(home, 'Library', 'Application Support', dir, 'User', 'globalStorage', 'state.vscdb'),
+    );
   }
   if (platform === 'win32') {
     const appData = (useEnvDirs && env.APPDATA) || join(home, 'AppData', 'Roaming');
-    return [join(appData, 'Antigravity', 'User', 'globalStorage', 'state.vscdb')];
+    return IDE_USER_DATA_DIR_NAMES.map((dir) =>
+      join(appData, dir, 'User', 'globalStorage', 'state.vscdb'),
+    );
   }
   const xdg = (useEnvDirs && env.XDG_CONFIG_HOME) || join(home, '.config');
-  return [join(xdg, 'Antigravity', 'User', 'globalStorage', 'state.vscdb')];
+  return IDE_USER_DATA_DIR_NAMES.map((dir) =>
+    join(xdg, dir, 'User', 'globalStorage', 'state.vscdb'),
+  );
 }
 
 function safeMtimeMs(filePath) {
@@ -399,18 +408,95 @@ export function inspectHostedRootAuth(conversationsDir) {
   return { kind: 'unverified', authType, emailHash: null };
 }
 
-async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
+function decodeSqliteItemValue(raw) {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string') return raw;
+  if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
+    return Buffer.from(raw).toString('utf8');
+  }
+  return String(raw);
+}
+
+const IDE_STATE_AUTH_QUERY =
+  "SELECT key, value FROM ItemTable WHERE key IN ('google.google-antigravity', 'antigravityAuthStatus')";
+
+export function extractEmailFromIdeStateValues(readValue) {
+  if (typeof readValue !== 'function') return '';
+  const parseJsonValue = (key) => {
+    const raw = decodeSqliteItemValue(readValue(key));
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Antigravity 2.x standalone IDE extension global state (`google.google-antigravity`)
+  const extState = parseJsonValue('google.google-antigravity');
+  if (extState) {
+    let storage = extState['antigravity-storage'];
+    if (typeof storage === 'string') {
+      try {
+        storage = JSON.parse(storage);
+      } catch {
+        storage = null;
+      }
+    }
+    const email = normalizeEmail(
+      storage?.['agy.onboarding.lastLoginUsername'] ||
+        storage?.['agy.auth.email'] ||
+        storage?.email ||
+        storage?.userEmail ||
+        storage?.account?.email ||
+        extState['agy.onboarding.lastLoginUsername'] ||
+        extState['agy.auth.email'] ||
+        extState.email ||
+        extState.account?.email ||
+        '',
+    );
+    if (email) return email;
+  }
+
+  // Antigravity 1.x VS Code fork (`antigravityAuthStatus`)
+  const authStatus = parseJsonValue('antigravityAuthStatus');
+  if (authStatus) {
+    const email = normalizeEmail(authStatus.email || authStatus.account?.email || '');
+    if (email) return email;
+  }
+
+  return '';
+}
+
+export function readEmailFromIdeStateDbSync(dbPath) {
+  if (!dbPath || !existsSync(dbPath)) return '';
+  let db;
+  try {
+    const { DatabaseSync } = loadSqliteSync();
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
+    const rows = db.prepare(IDE_STATE_AUTH_QUERY).all();
+    const byKey = new Map(rows.map((r) => [String(r?.key || ''), r?.value]));
+    return extractEmailFromIdeStateValues((key) => byKey.get(key));
+  } catch {
+    return '';
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
+}
+
+export async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
   if (!dbPath || !existsSync(dbPath)) return '';
   try {
     const { DatabaseSync } = await loadSqliteAsync();
     const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1500 });
     try {
-      const row = db.prepare("SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus'").get();
-      if (row?.value) {
-        const parsed = JSON.parse(String(row.value));
-        const email = normalizeEmail(parsed?.email || parsed?.account?.email || '');
-        if (email) return email;
-      }
+      const rows = db.prepare(IDE_STATE_AUTH_QUERY).all();
+      const byKey = new Map(rows.map((r) => [String(r?.key || ''), r?.value]));
+      const email = extractEmailFromIdeStateValues((key) => byKey.get(key));
+      if (email) return email;
     } finally {
       try {
         db.close();
@@ -425,12 +511,9 @@ async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
     try {
       const bytes = readFileSync(dbPath);
       db = new sqlJsModule.Database(bytes);
-      const res = db.exec("SELECT value FROM ItemTable WHERE key = 'antigravityAuthStatus'");
-      const val = res?.[0]?.values?.[0]?.[0];
-      if (val) {
-        const parsed = JSON.parse(String(val));
-        return normalizeEmail(parsed?.email || parsed?.account?.email || '');
-      }
+      const res = db.exec(IDE_STATE_AUTH_QUERY);
+      const byKey = new Map((res?.[0]?.values || []).map((row) => [String(row?.[0] || ''), row?.[1]]));
+      return extractEmailFromIdeStateValues((key) => byKey.get(key));
     } catch {
       return '';
     } finally {
@@ -460,39 +543,64 @@ export async function detectLocalActiveAccountHash({
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
   const explicitHint = normalizeSha256Hex(hintEmailHash) || hashEmailSha256(hintEmail) || '';
 
-  let ideHash = '';
-  let ideSource = '';
-  let ideMtimeMs = 0;
+  const guiSurfaces = [];
+  let desktopAppHash = '';
+  let desktopAppMtimeMs = 0;
 
-  // 1. Antigravity 2.0 Desktop App (`app_storage.json` -> `agy.onboarding.lastLoginUsername`) — directly readable by unified CLI!
+  // 1. Antigravity 2.0 Desktop App (`app_storage.json` -> `agy.onboarding.lastLoginUsername`)
   for (const appStoragePath of defaultDesktopAppStoragePaths({ home, platform, env })) {
     const res = readEmailFromDesktopAppStorage(appStoragePath);
     const h = hashEmailSha256(res.email) || '';
     if (h) {
-      ideHash = h;
-      ideSource = 'desktop-app-storage';
-      ideMtimeMs = res.mtimeMs;
+      desktopAppHash = h;
+      desktopAppMtimeMs = res.mtimeMs;
+      guiSurfaces.push({
+        hash: h,
+        source: 'desktop-app-storage',
+        mtimeMs: res.mtimeMs,
+        kind: 'desktop-app',
+      });
       break;
     }
   }
 
-  // 2. Fallback for Antigravity 1.x VS Code fork (`state.vscdb`)
-  if (!ideHash && ideStateDbPath) {
-    ideHash = hashEmailSha256(await readEmailFromIdeStateDb(ideStateDbPath, sqlJsModule)) || '';
-    if (ideHash) {
-      ideSource = 'ide-state';
-      ideMtimeMs = safeMtimeMs(ideStateDbPath);
+  // 2. Antigravity 2.x standalone IDE & 1.x VS Code fork (`state.vscdb`)
+  // Always inspect alongside Desktop App storage so a stale Desktop App login never shadows
+  // an active Antigravity 2.x IDE family login (and multi-group hooks can route per surface).
+  const ideDbCandidates = [
+    ...(ideStateDbPath ? [ideStateDbPath] : []),
+    ...defaultIdeStateDbPaths({ home, platform, env }),
+  ];
+  const seenIdePaths = new Set();
+  let ideStateHash = '';
+  for (const candidate of ideDbCandidates) {
+    if (!candidate || seenIdePaths.has(candidate)) continue;
+    seenIdePaths.add(candidate);
+    const h = hashEmailSha256(await readEmailFromIdeStateDb(candidate, sqlJsModule)) || '';
+    if (!h) continue;
+    const mtimeMs = safeMtimeMs(candidate);
+    guiSurfaces.push({
+      hash: h,
+      source: 'ide-state',
+      mtimeMs,
+      kind: 'ide',
+    });
+    if (!ideStateHash || (cleanExpected && h === cleanExpected && ideStateHash !== cleanExpected)) {
+      ideStateHash = h;
     }
   }
-  if (!ideHash) {
-    for (const candidate of defaultIdeStateDbPaths({ home, platform, env })) {
-      ideHash = hashEmailSha256(await readEmailFromIdeStateDb(candidate, sqlJsModule)) || '';
-      if (ideHash) {
-        ideSource = 'ide-state';
-        ideMtimeMs = safeMtimeMs(candidate);
-        break;
-      }
-    }
+
+  let ideHash = '';
+  let ideSource = '';
+  let ideMtimeMs = 0;
+  if (guiSurfaces.length > 0) {
+    const matchedGui = cleanExpected ? guiSurfaces.find((s) => s.hash === cleanExpected) : null;
+    const chosen =
+      matchedGui ||
+      guiSurfaces.reduce((best, cur) => (cur.mtimeMs > best.mtimeMs ? cur : best), guiSurfaces[0]);
+    ideHash = chosen.hash;
+    ideSource = chosen.source;
+    ideMtimeMs = chosen.mtimeMs;
   }
 
   const cliInfo = readEmailFromCliTokenFile(home);
@@ -527,7 +635,9 @@ export async function detectLocalActiveAccountHash({
     }
   }
 
-  const resolvedDesktop = ideHash || cached.desktop || explicitHint || cliHash || cached.any || null;
+  const resolvedDesktop = ideHash || cached.desktop || cached.ide || explicitHint || cliHash || cached.any || null;
+  const resolvedDesktopApp = desktopAppHash || (ideStateHash ? null : cached.desktop || null);
+  const resolvedIde = ideStateHash || cached.ide || null;
   const resolvedCli = explicitHint || cliHash || cached.cli || ideHash || cached.any || null;
 
   let primaryHash = null;
@@ -539,8 +649,8 @@ export async function detectLocalActiveAccountHash({
     if (ideHash) {
       primaryHash = ideHash;
       primarySource = ideSource;
-    } else if (cached.desktop) {
-      primaryHash = cached.desktop;
+    } else if (cached.ide || cached.desktop) {
+      primaryHash = cached.ide || cached.desktop;
       primarySource = 'ide-cache';
     } else if (cliHash) {
       primaryHash = cliHash;
@@ -572,8 +682,8 @@ export async function detectLocalActiveAccountHash({
   } else if (ideHash) {
     primaryHash = ideHash;
     primarySource = ideSource;
-  } else if (cached.desktop || cached.cli || cached.any) {
-    primaryHash = cached.cli || cached.desktop || cached.any;
+  } else if (cached.desktop || cached.ide || cached.cli || cached.any) {
+    primaryHash = cached.cli || cached.ide || cached.desktop || cached.any;
     primarySource = 'hook-cache';
   }
 
@@ -582,6 +692,8 @@ export async function detectLocalActiveAccountHash({
     source: primarySource,
     bySource: {
       desktop: resolvedDesktop,
+      desktopApp: resolvedDesktopApp,
+      ide: resolvedIde,
       cli: resolvedCli,
     },
   };

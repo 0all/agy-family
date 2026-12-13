@@ -251,11 +251,13 @@ export function resolveMembershipForAccount(memberships, { activeHash = '', acti
   const list = Array.isArray(memberships) ? memberships.filter((m) => m && m.url) : [];
   if (list.length === 0) return { membership: null, matched: false, reason: 'empty', activeHash: '' };
   const surfaceRaw =
-    surface === 'desktop'
-      ? activeBySource?.desktop || activeHash
-      : surface === 'cli'
-        ? activeBySource?.cli || activeHash
-        : activeHash || activeBySource?.cli || activeBySource?.desktop;
+    surface === 'ide'
+      ? activeBySource?.ide || activeBySource?.desktop || activeHash
+      : surface === 'desktop'
+        ? activeBySource?.desktopApp || activeBySource?.desktop || activeHash
+        : surface === 'cli'
+          ? activeBySource?.cli || activeHash
+          : activeHash || activeBySource?.cli || activeBySource?.desktop || activeBySource?.ide;
   const slotHash = normalizeSha256Hex(surfaceRaw || '');
   if (slotHash) {
     const exact = list.find((m) => normalizeSha256Hex(m.expectedEmailHash) === slotHash);

@@ -579,7 +579,7 @@ export function resolveFamilyQuotas(membersRaw = []) {
     const hasCustom = Number.isFinite(num) && num >= 0;
     return {
       id: m.id,
-      pinnedPct: hasCustom ? (num === 0 ? 0 : Math.min(100, Math.max(0.1, num))) : null,
+      pinnedPct: hasCustom ? Math.min(100, Math.max(0, num)) : null,
       isAutoQuota: !hasCustom,
     };
   });
@@ -589,7 +589,7 @@ export function resolveFamilyQuotas(membersRaw = []) {
   const pinnedSum = pinned.reduce((sum, e) => sum + e.pinnedPct, 0);
 
   if (pinned.length === 0) {
-    const equalShare = roundPct(100 / entries.length);
+    const equalShare = 100 / entries.length;
     for (const e of entries) {
       result.set(e.id, { quotaPct: equalShare, isAutoQuota: true });
     }
@@ -597,11 +597,12 @@ export function resolveFamilyQuotas(membersRaw = []) {
   }
 
   if (pinnedSum <= 100) {
-    const remaining = Math.max(0, 100 - pinnedSum);
-    const autoShare = auto.length > 0 ? roundPct(Math.max(0.1, remaining / auto.length)) : 0;
+    // Eliminate binary float subtraction residue (e.g. 100 - 99.9 -> 0.1) so auto members split the true remainder.
+    const remaining = Math.max(0, Math.round((100 - pinnedSum) * 1e6) / 1e6);
+    const autoShare = auto.length > 0 ? remaining / auto.length : 0;
     for (const e of entries) {
       result.set(e.id, {
-        quotaPct: e.isAutoQuota ? autoShare : roundPct(e.pinnedPct),
+        quotaPct: e.isAutoQuota ? autoShare : e.pinnedPct,
         isAutoQuota: e.isAutoQuota,
       });
     }
@@ -615,7 +616,7 @@ export function resolveFamilyQuotas(membersRaw = []) {
   for (const e of entries) {
     const w = e.isAutoQuota ? autoNominal : e.pinnedPct;
     result.set(e.id, {
-      quotaPct: roundPct((w / weightSum) * 100),
+      quotaPct: (w / weightSum) * 100,
       isAutoQuota: e.isAutoQuota,
     });
   }
@@ -665,7 +666,11 @@ export function computeSubscriptionQuotaAllocation({
   for (const m of members) {
     const rawQuota = quotasMap.get(m.id)?.quotaPct;
     const isZeroQuota = rawQuota === 0;
-    const quota = isZeroQuota ? 0 : Math.max(0.1, rawQuota ?? 100 / members.length);
+    const quota = isZeroQuota
+      ? 0
+      : Number.isFinite(rawQuota) && rawQuota > 0
+        ? rawQuota
+        : 100 / members.length;
     const evaluatePool = (poolKey, key) => {
       const w = windows[key];
       if (!w) return { available: false, poolKey };
@@ -678,19 +683,22 @@ export function computeSubscriptionQuotaAllocation({
       const provisional = Boolean(consumed > 0 && info.status === 'pending');
       const memberUsage = usage.get(m.id) || { usd: 0, tokens: 0, steps: 0 };
       const weight = hasUsage ? (memberUsage[basis] || 0) / denom[basis] : 0;
-      const memberPoolPct = unattributedEmpty ? null : roundPct(consumed * weight);
-      const quotaUsedPct = unattributedEmpty
+      const rawMemberPoolPct = unattributedEmpty ? null : consumed * weight;
+      const memberPoolPct = unattributedEmpty ? null : roundPct(rawMemberPoolPct);
+      const rawQuotaUsedPct = unattributedEmpty
         ? null
         : isZeroQuota
-          ? (memberPoolPct > 0 ? roundPct(Math.max(100.1, 100 + memberPoolPct)) : 0)
-          : roundPct((memberPoolPct / quota) * 100);
+          ? (rawMemberPoolPct > 0 ? Math.max(100.1, 100 + rawMemberPoolPct) : 0)
+          : (rawMemberPoolPct / quota) * 100;
+      const quotaUsedPct = unattributedEmpty ? null : roundPct(rawQuotaUsedPct);
+      const warnThreshold = Number(settings.warnPct) || 80;
       const status = unattributedEmpty
         ? 'pending'
         : isZeroQuota
-          ? (memberPoolPct > 0 ? 'over' : 'ok')
-          : quotaUsedPct > 100
+          ? (rawMemberPoolPct > 0 ? 'over' : 'ok')
+          : rawQuotaUsedPct > 100 + 1e-9
             ? 'over'
-            : quotaUsedPct >= (Number(settings.warnPct) || 80)
+            : rawQuotaUsedPct >= warnThreshold - 1e-9
               ? 'warn'
               : 'ok';
       const pendingMembers = provisional && Array.isArray(info.uncoveredMembers) ? info.uncoveredMembers : [];
@@ -750,21 +758,25 @@ export function evaluateQuotaProgress({
 } = {}) {
   const parsedQuota = quotaPct === null || quotaPct === undefined || quotaPct === '' ? 100 : Number(quotaPct);
   const isZeroQuota = Number.isFinite(parsedQuota) && parsedQuota === 0;
-  const safeQuota = isZeroQuota ? 0 : Math.max(0.1, Number.isFinite(parsedQuota) && parsedQuota > 0 ? parsedQuota : 100);
-  const sharePct = totalUsd > 0 ? roundPct((usedUsd / totalUsd) * 100) : 0;
+  const safeQuota = isZeroQuota ? 0 : (Number.isFinite(parsedQuota) && parsedQuota > 0 ? parsedQuota : 100);
+  const rawSharePct = totalUsd > 0 ? (usedUsd / totalUsd) * 100 : 0;
+  const sharePct = roundPct(rawSharePct);
   const poolCredits = Math.max(0, Number(poolTotalCredits) || 0);
   const rate = Math.max(1, Number(creditsPerUsd) || 100);
 
   if (poolCredits > 0) {
     const usedCredits = Math.max(0, usedUsd * rate);
     const memberQuotaCredits = isZeroQuota ? 0 : poolCredits * (safeQuota / 100);
-    const poolUsedPct = roundPct((usedCredits / poolCredits) * 100);
-    const quotaUsedPct = isZeroQuota
-      ? (usedCredits > 0 ? roundPct(Math.max(100.1, 100 + poolUsedPct)) : 0)
-      : (memberQuotaCredits > 0 ? roundPct((usedCredits / memberQuotaCredits) * 100) : 0);
+    const rawPoolUsedPct = (usedCredits / poolCredits) * 100;
+    const poolUsedPct = roundPct(rawPoolUsedPct);
+    const rawQuotaUsedPct = isZeroQuota
+      ? (usedCredits > 0 ? Math.max(100.1, 100 + rawPoolUsedPct) : 0)
+      : (memberQuotaCredits > 0 ? (usedCredits / memberQuotaCredits) * 100 : 0);
+    const quotaUsedPct = roundPct(rawQuotaUsedPct);
+    const warnThreshold = Number(warnPct) || 80;
     const status = isZeroQuota
       ? (usedCredits > 0 ? 'over' : 'ok')
-      : quotaUsedPct > 100 ? 'over' : quotaUsedPct >= (Number(warnPct) || 80) ? 'warn' : 'ok';
+      : rawQuotaUsedPct > 100 + 1e-9 ? 'over' : rawQuotaUsedPct >= warnThreshold - 1e-9 ? 'warn' : 'ok';
     return {
       quotaMode: 'pool',
       sharePct,
@@ -782,18 +794,19 @@ export function evaluateQuotaProgress({
       quotaMode: 'relative',
       sharePct,
       poolUsedPct: sharePct,
-      quotaUsedPct: hasUsed ? roundPct(Math.max(100.1, 100 + sharePct)) : 0,
+      quotaUsedPct: hasUsed ? roundPct(Math.max(100.1, 100 + rawSharePct)) : 0,
       quotaStatus: hasUsed ? 'over' : 'ok',
       usedCreditsEst: Math.round(Math.max(0, usedUsd * rate)),
       quotaCredits: null,
     };
   }
 
-  const quotaUsedPct = totalUsd > 0 ? roundPct((sharePct / safeQuota) * 100) : 0;
+  const rawQuotaUsedPct = totalUsd > 0 ? (rawSharePct / safeQuota) * 100 : 0;
+  const quotaUsedPct = roundPct(rawQuotaUsedPct);
   let status = 'ok';
   if (memberCount > 1 && totalUsd >= 1.0) {
-    if (quotaUsedPct > 125) status = 'over';
-    else if (quotaUsedPct > 105) status = 'warn';
+    if (rawQuotaUsedPct > 125 + 1e-9) status = 'over';
+    else if (rawQuotaUsedPct > 105 + 1e-9) status = 'warn';
   }
   return {
     quotaMode: 'relative',

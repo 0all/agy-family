@@ -197,3 +197,14 @@ export function roundUsd(n) {
 export function roundPct(n) {
   return Math.round((Number(n) || 0) * 10) / 10;
 }
+
+// Round a quota share for API/UI display without collapsing tiny positive shares (e.g. 0.02%) to 0.
+export function roundQuotaDisplayPct(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return 0;
+  if (v >= 0.1) return roundPct(v);
+  const r2 = Math.round(v * 100) / 100;
+  if (r2 > 0) return r2;
+  const r4 = Math.round(v * 10_000) / 10_000;
+  return r4 > 0 ? r4 : Number(v.toPrecision(2));
+}

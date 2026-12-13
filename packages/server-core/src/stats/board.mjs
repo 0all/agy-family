@@ -19,6 +19,7 @@ import {
   HOUR_MS,
   maskEmailDisplay,
   roundPct,
+  roundQuotaDisplayPct,
   roundUsd,
 } from './pricing-format.mjs';
 import {
@@ -482,7 +483,7 @@ export async function buildBoardPayload(
     const usedUsd = roundUsd(agg.usedUsd);
     const capUsd = resolveMemberCap(raw, win.period, settings);
     const capEval = evaluateCapStatus(usedUsd, capUsd, settings.warnPct);
-    const qAlloc = quotasMap.get(raw.id) || { quotaPct: roundPct(100 / Math.max(1, activeMemberCount)), isAutoQuota: true };
+    const qAlloc = quotasMap.get(raw.id) || { quotaPct: 100 / Math.max(1, activeMemberCount), isAutoQuota: true };
     const qEval = evaluateQuotaProgress({
       usedUsd,
       totalUsd,
@@ -561,7 +562,7 @@ export async function buildBoardPayload(
       cacheSavedUsd: roundUsd(agg.cacheSavedUsd),
       estPlanSplit,
       steps: agg.steps,
-      quotaPct: qAlloc.quotaPct,
+      quotaPct: roundQuotaDisplayPct(qAlloc.quotaPct),
       isAutoQuota: qAlloc.isAutoQuota,
       poolUsedPct: effectivePoolUsedPct,
       quotaUsedPct: effectiveQuotaUsedPct,
@@ -892,7 +893,7 @@ export async function buildMemberDetailPayload(
     'SELECT id, name, role, quota_pct, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1 ORDER BY created_at ASC',
   );
   const quotasMap = resolveFamilyQuotas(activeMembers);
-  const qAlloc = quotasMap.get(member.id) || { quotaPct: roundPct(100 / Math.max(1, activeMembers.length)), isAutoQuota: true };
+  const qAlloc = quotasMap.get(member.id) || { quotaPct: 100 / Math.max(1, activeMembers.length), isAutoQuota: true };
   const { masterSubscriptionQuota } = await loadAllSubscriptionQuotas(db, now, activeMembers);
   const poolTotalCredits = masterSubscriptionQuota.configured ? 0 : Math.max(0, Number(settings.poolTotalCredits) || 0);
   const creditsPerUsd = Math.max(1, Number(settings.creditsPerUsd) || 100);
@@ -1151,7 +1152,7 @@ export async function buildMemberDetailPayload(
   };
   const quota = {
     quotaMode: poolTotalCredits > 0 ? 'pool' : subAllocDetail.active ? 'subscription' : 'relative',
-    quotaPct: qAlloc.quotaPct,
+    quotaPct: roundQuotaDisplayPct(qAlloc.quotaPct),
     isAutoQuota: qAlloc.isAutoQuota,
     poolTotalCredits,
     ...(subDetailMember ? { subscription: subDetailMember } : {}),
@@ -1194,7 +1195,7 @@ export async function buildMemberDetailPayload(
     quotaMode: quota.quotaMode,
     quotaStatus: subDetailMember ? subDetailMember.quotaStatus : quota.today.quotaStatus,
     quotaProvisional: Boolean(subDetailMember?.provisional),
-    quotaPct: quota.quotaPct,
+    quotaPct: qAlloc.quotaPct,
     subscriptionUsage: subDetailMember ? { gemini: subDetailMember.gemini, thirdParty: subDetailMember.thirdParty, pendingMembers: subDetailMember.pendingMembers || [] } : null,
     capStatus: caps.capStatus,
     capReason: caps.capReason,

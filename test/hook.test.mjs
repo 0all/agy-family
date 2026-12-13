@@ -1214,3 +1214,145 @@ test('multi-group hooks (#17): PreInvocation routes locks per active Google acco
   assert.equal(afterLeave.memberships.length, 1);
   assert.equal(afterLeave.memberships[0].id, 'primary');
 });
+
+test('surface-aware Desktop App vs Antigravity 2.x IDE routing in PreInvocation (#19 + #17)', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { defaultDesktopAppStoragePaths, defaultIdeStateDbPaths, hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-hook-ide2x-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+
+  const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const emailA = 'desktop.groupa@example.test';
+  const emailB = 'ide.groupb@example.test';
+  const hashA = hashEmailSha256(emailA);
+  const hashB = hashEmailSha256(emailB);
+
+  // Desktop App (`app_storage.json`) signed into Group A (locked)
+  const appStoragePath = defaultDesktopAppStoragePaths({ home })[0];
+  mkdirSync(join(appStoragePath, '..'), { recursive: true });
+  writeFileSync(appStoragePath, JSON.stringify({ 'agy.onboarding.lastLoginUsername': emailA }));
+
+  // Antigravity 2.x standalone IDE (`Antigravity IDE/.../state.vscdb`) signed into Group B (unlocked)
+  const ideDbPath = defaultIdeStateDbPaths({ home })[0];
+  mkdirSync(join(ideDbPath, '..'), { recursive: true });
+  const ideDb = new DatabaseSync(ideDbPath);
+  ideDb.exec('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
+  ideDb
+    .prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)')
+    .run(
+      'google.google-antigravity',
+      Buffer.from(JSON.stringify({ 'antigravity-storage': { 'agy.onboarding.lastLoginUsername': emailB } }), 'utf8'),
+    );
+  ideDb.close();
+
+  const cfgDir = join(home, '.config', 'agy-family');
+  const dirB = join(cfgDir, 'memberships', 'grp_beta');
+  mkdirSync(dirB, { recursive: true });
+
+  writeFileSync(
+    join(cfgDir, 'client.json'),
+    JSON.stringify({
+      version: 2,
+      activeId: 'primary',
+      deviceId: 'dev_surface_split',
+      memberships: [
+        {
+          id: 'primary',
+          url: 'https://alpha.example.test',
+          token: 'agf_alpha',
+          memberId: 'mem_a',
+          memberName: 'AliceA',
+          boardTitle: 'Alpha Family',
+          expectedEmailHash: hashA,
+          stateDir: '',
+        },
+        {
+          id: 'grp_beta',
+          url: 'https://beta.example.test',
+          token: 'agf_beta',
+          memberId: 'mem_b',
+          memberName: 'AliceB',
+          boardTitle: 'Beta Family',
+          expectedEmailHash: hashB,
+          stateDir: 'memberships/grp_beta',
+        },
+      ],
+    }),
+  );
+  // Alpha (Desktop App) is locked; Beta (Antigravity 2.x IDE) is unlocked.
+  writeFileSync(
+    join(cfgDir, 'lock-state.json'),
+    JSON.stringify({
+      url: 'https://alpha.example.test',
+      checkedAt: now - 1_000,
+      lock: { locked: true, source: 'manual', reason: 'Desktop Group A locked' },
+    }),
+  );
+  writeFileSync(
+    join(dirB, 'lock-state.json'),
+    JSON.stringify({
+      url: 'https://beta.example.test',
+      checkedAt: now - 1_000,
+      lock: { locked: false, source: 'auto' },
+    }),
+  );
+
+  const noNetFetch = async () => {
+    throw new Error('fresh lock cache should avoid network');
+  };
+
+  // 1. Multi-group: Antigravity 2.x IDE prompt (no userEmail in payload) resolves Group B -> ALLOWED!
+  const idePass = await handlePreInvocation(
+    {
+      invocationNum: 0,
+      lastUserInput: 'Fix IDE feature',
+      transcriptPath: '/u/.gemini/antigravity-ide/brain/1/transcript.jsonl',
+    },
+    { home, fetchFn: noNetFetch, now },
+  );
+  assert.deepEqual(idePass, {}, 'Antigravity 2.x IDE logged into unlocked Group B must not be blocked by locked Desktop Group A');
+
+  // 2. Multi-group: Desktop App prompt (no userEmail in payload) resolves Group A -> BLOCKED!
+  const desktopBlock = await handlePreInvocation(
+    {
+      invocationNum: 0,
+      lastUserInput: 'Chat in Desktop App',
+      transcriptPath: '/u/.gemini/antigravity/brain/2/transcript.jsonl',
+    },
+    { home, fetchFn: noNetFetch, now },
+  );
+  assert.equal(desktopBlock.terminationBehavior, 'terminate');
+  assert.match(desktopBlock.injectSteps[0].errorMessage.userMessage, /Desktop Group A locked/);
+
+  // 3. Single-group: keep only locked Group A (Desktop App = family, Antigravity 2.x IDE = personal emailB)
+  writeFileSync(
+    join(cfgDir, 'client.json'),
+    JSON.stringify({
+      url: 'https://alpha.example.test',
+      token: 'agf_alpha',
+      memberId: 'mem_a',
+      memberName: 'AliceA',
+      boardTitle: 'Alpha Family',
+      expectedEmailHash: hashA,
+    }),
+  );
+  const singleIdePersonal = await handlePreInvocation(
+    {
+      invocationNum: 0,
+      lastUserInput: 'Personal work in 2.x IDE',
+      transcriptPath: '/u/.gemini/antigravity-ide/brain/9/transcript.jsonl',
+    },
+    { home, fetchFn: noNetFetch, now },
+  );
+  assert.deepEqual(singleIdePersonal, {}, 'Single-group locked on Desktop App must allow personal account signed into Antigravity 2.x IDE');
+
+  const singleDesktopLocked = await handlePreInvocation(
+    {
+      invocationNum: 0,
+      lastUserInput: 'Family work in Desktop App',
+      transcriptPath: '/u/.gemini/antigravity/brain/10/transcript.jsonl',
+    },
+    { home, fetchFn: noNetFetch, now },
+  );
+  assert.equal(singleDesktopLocked.terminationBehavior, 'terminate');
+});

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -16,12 +16,15 @@ import {
   CLOUD_CODE_PROD_BASE,
   syncPersonalAccountQuota,
   decodeInviteInput,
+  applyAccountAttributionFilter,
   defaultConversationRoots,
   defaultDesktopAppStoragePaths,
+  defaultIdeStateDbPaths,
   deriveAnonymousDeviceId,
   detectLocalActiveAccountHash,
   encodeInviteUri,
   estimateUsageUsd,
+  extractEmailFromIdeStateValues,
   extractLocalSubscriptionQuota,
   extractModelsDevRates,
   familyQuotaAuthPath,
@@ -43,6 +46,8 @@ import {
   parseStepUsageMetadata,
   probeLiveQuotaViaAgyCli,
   readAntigravitySystemCredentialSecret,
+  readEmailFromIdeStateDb,
+  readEmailFromIdeStateDbSync,
   readLocalActiveEmailHint,
   readLocalAntigravityCredential,
   readSavedFamilyQuotaCredential,
@@ -2320,4 +2325,155 @@ test('extractLocalSubscriptionQuota never leaks Account A quota into Board B whe
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
+});
+
+test('Antigravity 2.x standalone IDE state.vscdb detection, Desktop App coexistence, and ls email hint (#19)', async (t) => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'agf-ide2x-'));
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+
+  // 1. defaultIdeStateDbPaths puts Antigravity IDE (2.x) ahead of Antigravity (1.x) on all platforms
+  const darwinPaths = defaultIdeStateDbPaths({ home: '/Users/alice', platform: 'darwin', env: {} });
+  assert.deepEqual(darwinPaths, [
+    '/Users/alice/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb',
+    '/Users/alice/Library/Application Support/Antigravity/User/globalStorage/state.vscdb',
+  ]);
+  const winPaths = defaultIdeStateDbPaths({
+    home: '/Users/alice',
+    platform: 'win32',
+    env: { APPDATA: '/Users/alice/AppData/Roaming' },
+  });
+  assert.ok(winPaths[0].includes('Antigravity IDE'));
+  assert.ok(winPaths[1].includes('Antigravity'));
+  const linuxPaths = defaultIdeStateDbPaths({
+    home: '/home/alice',
+    platform: 'linux',
+    env: { XDG_CONFIG_HOME: '/home/alice/.cfg' },
+  });
+  assert.deepEqual(linuxPaths, [
+    '/home/alice/.cfg/Antigravity IDE/User/globalStorage/state.vscdb',
+    '/home/alice/.cfg/Antigravity/User/globalStorage/state.vscdb',
+  ]);
+
+  // 2. extractEmailFromIdeStateValues supports 2.x TEXT/BLOB, 1.x fallback, and prefers 2.x on upgraded DBs
+  const blobPayload = Buffer.from(
+    JSON.stringify({ 'antigravity-storage': { 'agy.onboarding.lastLoginUsername': 'Ide.Family@gmail.com' } }),
+    'utf8',
+  );
+  assert.equal(
+    extractEmailFromIdeStateValues((k) => (k === 'google.google-antigravity' ? blobPayload : null)),
+    'ide.family@gmail.com',
+  );
+  assert.equal(
+    extractEmailFromIdeStateValues((k) =>
+      k === 'google.google-antigravity'
+        ? JSON.stringify({ 'antigravity-storage': { 'agy.auth.email': 'auth.fallback@gmail.com' } })
+        : k === 'antigravityAuthStatus'
+          ? JSON.stringify({ email: 'legacy.1x@gmail.com' })
+          : null,
+    ),
+    'auth.fallback@gmail.com',
+    '2.x extension state must win over stale 1.x antigravityAuthStatus',
+  );
+  assert.equal(
+    extractEmailFromIdeStateValues((k) =>
+      k === 'antigravityAuthStatus' ? JSON.stringify({ account: { email: 'legacy.1x@gmail.com' } }) : null,
+    ),
+    'legacy.1x@gmail.com',
+  );
+
+  // 3. Real SQLite state.vscdb under Antigravity IDE/User/globalStorage/state.vscdb (BLOB value)
+  const familyEmail = 'ide.family@gmail.com';
+  const personalEmail = 'stale.desktop@gmail.com';
+  const familyHash = hashEmailSha256(familyEmail);
+  const personalHash = hashEmailSha256(personalEmail);
+
+  const ideDbPath = join(
+    fakeHome,
+    'Library',
+    'Application Support',
+    'Antigravity IDE',
+    'User',
+    'globalStorage',
+    'state.vscdb',
+  );
+  mkdirSync(join(fakeHome, 'Library', 'Application Support', 'Antigravity IDE', 'User', 'globalStorage'), {
+    recursive: true,
+  });
+  const ideDb = new DatabaseSync(ideDbPath);
+  ideDb.exec('CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)');
+  ideDb
+    .prepare('INSERT INTO ItemTable (key, value) VALUES (?, ?)')
+    .run('google.google-antigravity', blobPayload);
+  ideDb.close();
+
+  assert.equal(await readEmailFromIdeStateDb(ideDbPath), familyEmail);
+  assert.equal(readEmailFromIdeStateDbSync(ideDbPath), familyEmail);
+
+  // 4. Pure Antigravity 2.x IDE install (no CLI token, no Desktop App app_storage.json)
+  const pureIde = await detectLocalActiveAccountHash({
+    home: fakeHome,
+    clientKind: 'cli',
+    expectedEmailHash: familyHash,
+    platform: 'darwin',
+    env: {},
+  });
+  assert.equal(pureIde.emailHash, familyHash);
+  assert.equal(pureIde.source, 'ide-state');
+  assert.equal(pureIde.bySource.desktop, familyHash);
+  assert.equal(pureIde.bySource.ide, familyHash);
+  assert.equal(pureIde.bySource.desktopApp, null);
+
+  const pureHint = readLocalActiveEmailHint({ home: fakeHome, platform: 'darwin', env: {} });
+  assert.equal(pureHint?.email, familyEmail);
+  assert.equal(pureHint?.source, 'ide-state');
+
+  // 5. Stale Desktop App (personal account) + active Antigravity 2.x IDE (bound family account):
+  //    must resolve verified from ide-state instead of marking mismatch!
+  const desktopAppPath = join(fakeHome, 'Library', 'Application Support', 'Antigravity', 'app_storage.json');
+  mkdirSync(join(fakeHome, 'Library', 'Application Support', 'Antigravity'), { recursive: true });
+  writeFileSync(desktopAppPath, JSON.stringify({ 'agy.onboarding.lastLoginUsername': personalEmail }));
+  const olderSec = Math.floor(Date.now() / 1000) - 600;
+  const newerSec = olderSec + 300;
+  utimesSync(desktopAppPath, olderSec, olderSec);
+  utimesSync(ideDbPath, newerSec, newerSec);
+
+  const coexIdeFamily = await detectLocalActiveAccountHash({
+    home: fakeHome,
+    clientKind: 'cli',
+    expectedEmailHash: familyHash,
+    platform: 'darwin',
+    env: {},
+  });
+  assert.equal(coexIdeFamily.emailHash, familyHash);
+  assert.equal(coexIdeFamily.source, 'ide-state');
+  assert.equal(coexIdeFamily.bySource.desktop, familyHash);
+  assert.equal(coexIdeFamily.bySource.desktopApp, personalHash);
+  assert.equal(coexIdeFamily.bySource.ide, familyHash);
+
+  const attr = applyAccountAttributionFilter(
+    [{ hourMs: Date.UTC(2026, 11, 12, 10, 0, 0), source: 'desktop', model: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, thinkingTokens: 0, steps: 1 }],
+    { expectedEmailHash: familyHash, activeEmailHash: coexIdeFamily.emailHash, activeBySource: coexIdeFamily.bySource },
+  );
+  assert.equal(attr.accountStatus, 'verified');
+  assert.equal(attr.pausedByMismatch, false);
+  assert.equal(attr.buckets.length, 1);
+
+  // readLocalActiveEmailHint also prefers the newer Antigravity 2.x IDE login over stale Desktop App
+  const fresherHint = readLocalActiveEmailHint({ home: fakeHome, platform: 'darwin', env: {} });
+  assert.equal(fresherHint?.email, familyEmail);
+  assert.equal(fresherHint?.source, 'ide-state');
+
+  // 6. Reverse: Desktop App has bound family account while Antigravity 2.x IDE has personal account
+  const coexDesktopFamily = await detectLocalActiveAccountHash({
+    home: fakeHome,
+    clientKind: 'cli',
+    expectedEmailHash: personalHash,
+    platform: 'darwin',
+    env: {},
+  });
+  assert.equal(coexDesktopFamily.emailHash, personalHash);
+  assert.equal(coexDesktopFamily.source, 'desktop-app-storage');
+  assert.equal(coexDesktopFamily.bySource.desktop, personalHash);
+  assert.equal(coexDesktopFamily.bySource.desktopApp, personalHash);
+  assert.equal(coexDesktopFamily.bySource.ide, familyHash);
 });
