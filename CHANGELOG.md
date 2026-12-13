@@ -2,6 +2,22 @@
 
 All notable changes to **agy-family** are documented in this file.
 
+## [0.7.6] - 2026-12-13
+
+### Fixed
+- **Antigravity 2.x standalone IDE account detection & Desktop/IDE coexistence (`#19`)** (`packages/core/src/account.mjs`, `packages/core/src/quota.mjs`, `packages/cli/src/prompt.mjs`, `packages/cli/src/hook.mjs`, `packages/cli/src/client-state.mjs`):
+  - Added `Antigravity IDE/User/globalStorage/state.vscdb` discovery ahead of 1.x `Antigravity` across macOS, Windows, and Linux, and added read-only parsing of 2.x extension state (`google.google-antigravity` → `antigravity-storage` → `agy.onboarding.lastLoginUsername` / `agy.auth.email`, handling both SQLite `TEXT` and `BLOB` values) alongside 1.x `antigravityAuthStatus`.
+  - Evaluated Desktop App `app_storage.json` and IDE `state.vscdb` together instead of short-circuiting on Desktop App so a stale Desktop App account never marks an active Antigravity 2.x IDE family login as `mismatch`.
+  - Extended `readLocalActiveEmailHint` (`agy-family ls`), `discoverLocalAccountCandidates`, and multi-group `PreInvocation` surface routing (`ide` vs `desktop` vs `cli`) so Desktop App and Antigravity 2.x IDE can hold different family or personal accounts on the same machine without cross-surface misblocking.
+- **Exact family quota remainder splitting without `0.1%` floor inflation (`#21`)** (`packages/server-core/src/stats/quota-reconcile.mjs`, `packages/server-core/src/stats/pricing-format.mjs`, `packages/server-core/src/stats/board.mjs`, `packages/server-core/src/routes/admin.mjs`):
+  - Preserved exact floating-point shares inside `resolveFamilyQuotas` and removed the artificial `0.1%` floor so 6-way (`100/6`), 3-way (`100/3`), full-pinned (`[100, null×5]` → `[100, 0×5]`), and tiny-remainder (`[99.9, null×5]` → `[99.9, 0.02×5]`) splits always sum to exact `100.0%` and evaluate downstream thresholds accurately without over-allocating.
+  - Added `roundQuotaDisplayPct` at API/UI display boundaries to keep clean 1-decimal rendering for normal shares while preventing tiny positive shares (`0.02%`) from collapsing to `0%`.
+
+### Improved
+- **Safer `usage_since` defaults, UI ergonomics & future-date validation (`#18`)** (`packages/server-core/src/routes/admin.mjs`, `packages/server-core/src/ui/`, `packages/cli/bin/agy-family.mjs`):
+  - Changed `POST /api/admin/members` to default omitted `usageSince` to `null` (preserving in-cycle history during initial board setup), added support for `usageSince: "now"` (and `agy-family invite --since now`), and added an opt-in **"Count usage from now only"** checkbox (unchecked by default) in the Admin Add Member form.
+  - Rejected future `usageSince` timestamps (`> now + 5m`) with HTTP `400`, and added a confirmation prompt (`window.confirm`) before executing destructive `purgeBeforeUsageSince` deletion in Admin member editing.
+
 ## [0.7.5] - 2026-12-12
 
 ### Added
