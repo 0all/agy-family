@@ -2334,24 +2334,26 @@ test('Antigravity 2.x standalone IDE state.vscdb detection, Desktop App coexiste
   // 1. defaultIdeStateDbPaths puts Antigravity IDE (2.x) ahead of Antigravity (1.x) on all platforms
   const darwinPaths = defaultIdeStateDbPaths({ home: '/Users/alice', platform: 'darwin', env: {} });
   assert.deepEqual(darwinPaths, [
-    '/Users/alice/Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb',
-    '/Users/alice/Library/Application Support/Antigravity/User/globalStorage/state.vscdb',
+    join('/Users/alice', 'Library', 'Application Support', 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb'),
+    join('/Users/alice', 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
   ]);
   const winPaths = defaultIdeStateDbPaths({
     home: '/Users/alice',
     platform: 'win32',
     env: { APPDATA: '/Users/alice/AppData/Roaming' },
   });
-  assert.ok(winPaths[0].includes('Antigravity IDE'));
-  assert.ok(winPaths[1].includes('Antigravity'));
+  assert.deepEqual(winPaths, [
+    join('/Users/alice/AppData/Roaming', 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb'),
+    join('/Users/alice/AppData/Roaming', 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
+  ]);
   const linuxPaths = defaultIdeStateDbPaths({
     home: '/home/alice',
     platform: 'linux',
     env: { XDG_CONFIG_HOME: '/home/alice/.cfg' },
   });
   assert.deepEqual(linuxPaths, [
-    '/home/alice/.cfg/Antigravity IDE/User/globalStorage/state.vscdb',
-    '/home/alice/.cfg/Antigravity/User/globalStorage/state.vscdb',
+    join('/home/alice/.cfg', 'Antigravity IDE', 'User', 'globalStorage', 'state.vscdb'),
+    join('/home/alice/.cfg', 'Antigravity', 'User', 'globalStorage', 'state.vscdb'),
   ]);
 
   // 2. extractEmailFromIdeStateValues supports 2.x TEXT/BLOB, 1.x fallback, and prefers 2.x on upgraded DBs
